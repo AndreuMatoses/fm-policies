@@ -121,3 +121,67 @@ Items 1 and 2 first: they are simple and remove the largest cost on a GPU. Then 
   the sample 82 % of the way with 10 steps and 98 % with 1000).
 - **Check of the hybrid model on real data:** a comparison with `hybrid-flow-planning` needs a port
   of its dataset class and of its plan metrics.
+
+## Design decisions to look at again
+
+These are not bugs. They are choices that work now and that have a known weak point.
+
+### 1. The "no observation" input for guidance is zeros
+
+- **Now:** for classifier-free guidance, the model also learns without the conditioning. For the
+  label it gets a special "null" label. For the observation it gets zeros.
+- **Weak point:** after the normalization, zeros are the average observation, which is a real
+  situation. So the model cannot tell "no observation" from "the average observation". (Rotation
+  fields are an exception: zeros are not a valid rotation.)
+- **Fix A, a learned "no observation" token:** the same idea as the null label. For a dropped
+  sample, the model uses one learned vector in place of the observation tokens (or in place of the
+  observation embedding with `obs_mode="adaln"`). The model must know which samples are dropped, so
+  the trainer and the guidance code give it a mask (`obs_drop`: b, bool) in place of zeros.
+  Places: `Conditioner`, `FlowTrainer.drop_conditioning`, `_cat_null` in `simulators.py`.
+  About 25 lines. Old checkpoints then do not load.
+- **Fix B, do not drop the observation:** drop only the label, and always give the observation.
+  Guidance then makes the skill or goal stronger, but not the reaction to the observation. No null
+  observation is necessary. One flag in the trainer.
+- A and B answer two different questions (how to drop, and what to drop), so both can be done.
+
+### 2. Short episodes get more samples for each step
+
+- **Now:** a training sample picks an episode first, with equal chance, and then a step in it.
+- **Weak point:** a step of a short episode is picked more often than a step of a long episode.
+  The normalization uses all steps with equal weight, so the two do not agree exactly.
+- **Other choice:** pick a step from all steps of all episodes with equal chance.
+
+### 3. One mask drops the label and the observation together
+
+- **Now:** with `p_uncond`, a sample loses its label and its observation at the same time.
+- **Other choice:** two rates, one for the label and one for the observation. Guidance can then be
+  on the label only. See fix B of item 1.
+
+### 4. Token weights make a biased model
+
+- **Now:** `token_weights` gives each token class a weight in the loss of the discrete trainers.
+- **Weak point:** the model then learns `weight * probability`, not the probability. The sampler
+  makes a token with a small weight too rarely.
+- **Choice to make:** remove the option, or keep it for the cases where that effect is the goal.
+
+### 5. Guidance on the logits of the discrete sampler
+
+- **Now:** the sampler mixes the logits with and without the label, and picks the token from the
+  result. The speed of the reveal does not change.
+- **Other choice:** guidance on the rates (Nisonoff et al., https://arxiv.org/abs/2406.01572). The
+  tokens have the same distribution, but guided positions are also revealed sooner.
+
+### 6. "Trajectory for a given plan" has little training signal for long plans
+
+- **Now:** the hybrid trainer picks the two flow times independently. To make a trajectory for a
+  given plan, the model must have seen samples where all tokens of the plan are clean.
+- **Weak point:** with independent times, that happens for 1 of (L + 1) samples, for a plan of L
+  tokens. For long plans it is rare.
+- **Other choice:** for a part of the batch, set the token time to 1 (all tokens clean), and for
+  another part set the trajectory time to 1.
+
+### 7. Start values of the positional encodings
+
+- **Now:** the positional encodings of the transformer start as random values with a standard
+  deviation of 1, as in the old code. The other embeddings start at 0.02.
+- **Other choice:** 0.02 for all. This changes the training, so it needs a comparison run.
