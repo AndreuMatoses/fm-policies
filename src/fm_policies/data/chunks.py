@@ -268,8 +268,12 @@ class ChunkDataset(DataSampler):
             self._buffer(f"{split}_labels", torch.tensor([int(ep.get("label", 0)) for ep in eps]))  # N
 
         # Normalization statistics from the training episodes. The statistics of a relative action
-        # come from sampled chunks.
-        relative_chunks = self._physical("train", *self._indices("train", 4096))[1] if relative_actions else {}
+        # come from sampled chunks. A signal that is constant in the data is only centered: a
+        # division by its very small std would make sensor noise very large.
+        relative_chunks = {}
+        if relative_actions:
+            chunks = self._indices("train", 4096, torch.Generator().manual_seed(seed))
+            relative_chunks = {name: self._physical("train", *chunks)[1][name] for name in relative_actions}
         stats = {}
         for group in names:
             for name, _, field_kind in fields[group]:
@@ -278,7 +282,8 @@ class ChunkDataset(DataSampler):
                     if values is None:
                         values = torch.cat([torch.as_tensor(ep[group][name]) for ep in splits["train"]])
                     values = values.reshape(-1, values.shape[-1]).float()
-                    stats[f"{group}/{name}"] = (values.mean(dim=0), values.std(dim=0).clamp(min=1e-6))
+                    std = values.std(dim=0)
+                    stats[f"{group}/{name}"] = (values.mean(dim=0), torch.where(std < 1e-4, torch.ones_like(std), std))
         self.transform.set_stats(stats)
 
     @classmethod
@@ -294,12 +299,12 @@ class ChunkDataset(DataSampler):
             out[name], start = x[..., start : start + dim], start + dim
         return out
 
-    def _indices(self, split: str, num_samples: int):
+    def _indices(self, split: str, num_samples: int, generator: torch.Generator | None = None):
         """Random chunks: the episode (b,), the start step (b,) and the episode length (b,)."""
         lengths = getattr(self, f"{split}_lengths")
-        idx = torch.randint(0, len(lengths), (num_samples,), device=lengths.device)
-        start = (torch.rand(num_samples, device=lengths.device) * lengths[idx]).long()  # in [0, length - 1]
-        return idx, start, lengths[idx]
+        idx = torch.randint(0, len(lengths), (num_samples,), device=lengths.device, generator=generator)
+        start = torch.rand(num_samples, device=lengths.device, generator=generator) * lengths[idx]
+        return idx, start.long(), lengths[idx]  # the start is in [0, length - 1]
 
     def _physical(self, split: str, idx: torch.Tensor, start: torch.Tensor, lengths: torch.Tensor):
         """Physical observation frames {name: b n d} and action chunks {name: b T_chunk d} of the chunks."""

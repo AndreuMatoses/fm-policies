@@ -186,6 +186,16 @@ def test_relative_policy_returns_absolute_actions(policy_cls):
 ## Regression tests for the findings of the code review
 
 
+def test_constant_signal_is_only_centered():
+    episodes = robot_episodes()
+    for episode in episodes:
+        episode["obs"]["goal_height"] = torch.full((12, 1), 0.02)
+    tf = ChunkDataset(episodes, T_chunk=4).transform
+    assert tf.obs_goal_height_std == 1.0
+    noisy = {**episodes[0]["obs"], "goal_height": torch.full((12, 1), 0.021)}
+    assert tf.normalize_obs(noisy).abs().max() < 20  # a division by a tiny std would give 1000
+
+
 def test_guidance_training_without_class_labels(tmp_path):
     data = ChunkDataset(point_robot_episodes([make_trajectories("sin", 4, 20)]), T_chunk=8)  # the batch has "y"
     net = ChunkDiT(**data.transform.model_kwargs(), dim=32, depth=1, heads=2)  # no `num_classes`
