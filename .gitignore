@@ -1,0 +1,15 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Outputs, at the repository root only (src/fm_policies/data/ is library code)
+/runs/
+/wandb/
+/data/

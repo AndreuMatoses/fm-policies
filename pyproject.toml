@@ -1,0 +1,42 @@
+[project]
+name = "fm-policies"
+version = "0.1.0"
+description = "Flow matching policies for robot learning: a small, hackable research library."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "AndreuMatoses", email = "andreumatoses@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "einops>=0.8",
+    "h5py>=3.10",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "torch>=2.5",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+viz = ["matplotlib>=3.8", "imageio-ffmpeg>=0.5"]
+wandb = ["wandb>=0.18"]
+sim = ["mujoco>=3.2"]
+examples = ["fm-policies[viz,sim]", "torchvision>=0.20"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# Kept on purpose: `import torch.nn as nn` (PyTorch convention) and `dict(...)` for keyword arguments.
+ignore = ["PLR0402", "C408"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

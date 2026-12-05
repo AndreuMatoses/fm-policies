@@ -1,0 +1,210 @@
+import pytest
+import torch
+
+from fm_policies.data.chunks import ChunkDataset
+from fm_policies.data.samplers import SequenceSampler, TrajectorySampler
+from fm_policies.data.toy import GMM, make_trajectories, point_robot_episodes
+from fm_policies.models import ChunkDiT, DiscreteDiT, DiTVectorField, MLPVectorField
+from fm_policies.paths import CosineSchedule, GaussianPath, LinearPath, MaskedDiscretePath
+from fm_policies.simulators import (
+    EulerMaruyamaSimulator,
+    EulerSimulator,
+    HeunSimulator,
+    InpaintODE,
+    LangevinFlowSDE,
+    MaskedDiscreteSimulator,
+    VectorFieldODE,
+)
+from fm_policies.trainers import FlowTrainer, MaskedDiscreteFlowTrainer
+
+
+@pytest.mark.parametrize("path", [LinearPath(), GaussianPath(CosineSchedule())])
+def test_path_identities(path):
+    x0, x1 = torch.randn(8, 3, 2), torch.randn(8, 3, 2)
+    zeros, ones, t = torch.zeros(8), torch.ones(8), torch.rand(8) * 0.9
+    assert torch.allclose(path.sample_xt(x0, x1, zeros), x0, atol=1e-6)
+    assert torch.allclose(path.sample_xt(x0, x1, ones), x1, atol=1e-6)
+    # The target is the conditional vector field at xt.
+    xt = path.sample_xt(x0, x1, t)
+    assert torch.allclose(path.target(x0, x1, t), path.conditional_vector_field(xt, x1, t), atol=1e-4)
+    # The score formula holds for the conditional field and the conditional score.
+    u = path.conditional_vector_field(xt, x1, t)
+    assert torch.allclose(path.score_from_vector_field(u, xt, t), path.conditional_score(xt, x1, t), atol=1e-3)
+
+
+def test_linear_target():
+    x0, x1 = torch.randn(4, 5), torch.randn(4, 5)
+    assert torch.allclose(LinearPath().target(x0, x1, torch.rand(4)), x1 - x0)
+
+
+def test_masked_path():
+    path = MaskedDiscretePath(mask_index=7)
+    x1 = torch.randint(0, 7, (16, 10))
+    assert (path.sample_xt(x1, torch.zeros(16)) == 7).all()
+    assert (path.sample_xt(x1, torch.ones(16)) == x1).all()
+
+
+def test_model_shapes():
+    b, t, y = 4, torch.rand(4), torch.randint(0, 3, (4,))
+    assert MLPVectorField(2, num_classes=3)(torch.randn(b, 2), t, y=y).shape == (b, 2)
+    assert MLPVectorField(2)(torch.randn(b, 2), t).shape == (b, 2)
+    dit = DiTVectorField(img_size=8, patch_size=2, dim=32, depth=1, heads=2, num_classes=3)
+    assert dit(torch.randn(b, 1, 8, 8), t, y=y).shape == (b, 1, 8, 8)
+    chunk = ChunkDiT(T_chunk=6, d_action=3, dim=32, depth=1, heads=2, num_classes=3, obs_dim=5)
+    assert chunk(torch.randn(b, 6, 3), t, y=y, obs=torch.randn(b, 5)).shape == (b, 6, 3)
+    xattn = ChunkDiT(T_chunk=6, d_action=3, dim=32, depth=1, heads=2, obs_mode="xattn",
+                     obs_slices=[("a", 0, 2), ("b", 2, 5)], n_obs_steps=2)  # fmt: skip
+    assert xattn(torch.randn(b, 6, 3), t, obs=torch.randn(b, 10)).shape == (b, 6, 3)
+    disc = DiscreteDiT(seq_len=6, vocab_size=5, dim=32, depth=1, heads=2, num_classes=3)
+    assert disc(torch.randint(0, 6, (b, 6)), t, y=y).shape == (b, 6, 5)
+
+
+def test_cfg_scale_one_is_conditional():
+    net = MLPVectorField(2, num_classes=3).eval()
+    xt, t, y = torch.randn(4, 2), torch.rand(4), torch.randint(0, 3, (4,))
+    assert torch.allclose(VectorFieldODE(net, 1.0).drift_coefficient(xt, t, y=y), net(xt, t, y=y))
+    # w = 0 gives the unconditional field, which is the field of the null label.
+    assert torch.allclose(VectorFieldODE(net, 0.0).drift_coefficient(xt, t, y=y), net(xt, t), atol=1e-6)
+
+
+def test_simulators_run():
+    net = MLPVectorField(2).eval()
+    ode, path, ts, x0 = VectorFieldODE(net), LinearPath(), torch.linspace(0, 1, 6), torch.randn(4, 2)
+    assert EulerSimulator(ode).simulate(x0, ts).shape == (4, 2)
+    assert HeunSimulator(ode).simulate(x0, ts, return_trajectory=True).shape == (4, 6, 2)
+    sde = LangevinFlowSDE(ode, path, sigma=0.5)
+    assert EulerMaruyamaSimulator(sde).simulate(x0, ts).isfinite().all()
+    # sigma = 0 gives the ODE.
+    assert torch.allclose(EulerMaruyamaSimulator(LangevinFlowSDE(ode, path, 0.0)).simulate(x0, ts),
+                          EulerSimulator(ode).simulate(x0, ts), atol=1e-5)  # fmt: skip
+
+
+def test_inpaint_weight_one_reaches_target():
+    ode = InpaintODE(VectorFieldODE(MLPVectorField(2).eval()), LinearPath())
+    target = torch.randn(4, 2)
+    ode.set_inpaint(target, torch.tensor([1.0, 0.0]))
+    x = EulerSimulator(ode).simulate(torch.randn(4, 2), torch.linspace(0, 1, 11))
+    assert torch.allclose(x[:, 0], target[:, 0], atol=1e-4)
+
+
+@pytest.mark.parametrize("order", ["random", "confidence"])
+def test_masked_simulator_reveals_all(order):
+    net, path = DiscreteDiT(seq_len=8, vocab_size=5, dim=32, depth=1, heads=2).eval(), MaskedDiscretePath(5)
+    sim = MaskedDiscreteSimulator(net, path, order=order, remask_every=2)
+    x = sim.simulate(torch.full((4, 8), 5), torch.linspace(0, 1, 9))
+    assert (x < 5).all()
+
+
+def test_samplers():
+    trajs = [make_trajectories(kind, 3, 20) for kind in ("sin", "square", "spiral")]
+    batch = TrajectorySampler(trajs, return_mask=True).sample(5)
+    assert batch["x1"].shape == (5, 20, 2) and batch["mask"].shape == (5, 20, 1)
+    batch = ChunkDataset(point_robot_episodes(trajs), T_chunk=8).sample(5)
+    assert batch["x1"].shape == (5, 8, 2) and batch["obs"].shape == (5, 4) and batch["y"].shape == (5,)
+    batch = SequenceSampler([[torch.arange(6)], [torch.zeros(6)]]).sample(5)
+    assert batch["x1"].shape == (5, 6) and batch["x1"].dtype == torch.long
+
+
+def test_flow_trainer(tmp_path):
+    data = GMM(torch.tensor([[2.0, 0.0], [-2.0, 0.0]]), torch.tensor([0.2, 0.2]))
+    model = MLPVectorField(2, hidden_dim=32, num_classes=2)
+    trainer = FlowTrainer(data, p_uncond=0.2)
+    losses = trainer.train(model, num_steps=20, batch_size=64, warmup_steps=5, output_dir=str(tmp_path))
+    assert len(losses) == 20 and all(torch.isfinite(torch.tensor(losses)))
+    assert (tmp_path / trainer.output_dir.split("/")[-1] / "step_000019.pt").exists()
+
+
+def test_chunk_and_discrete_trainers(tmp_path):
+    data = ChunkDataset(point_robot_episodes([make_trajectories("sin", 4, 20)]), T_chunk=8, return_mask=True)
+    model = ChunkDiT(T_chunk=8, d_action=2, dim=32, depth=1, heads=2, num_classes=1, obs_dim=4)
+    FlowTrainer(data, p_uncond=0.1).train(model, num_steps=3, batch_size=8, output_dir=str(tmp_path))
+
+    data = SequenceSampler([[torch.randint(0, 5, (6,)) for _ in range(4)]])
+    model = DiscreteDiT(seq_len=6, vocab_size=5, dim=32, depth=1, heads=2, num_classes=1)
+    trainer = MaskedDiscreteFlowTrainer(data, MaskedDiscretePath(5), p_uncond=0.1, token_weights=torch.ones(5))
+    trainer.train(model, num_steps=3, batch_size=8, output_dir=str(tmp_path))
+
+
+def test_hybrid(tmp_path):
+    from fm_policies.data.toy import WaypointPlans
+    from fm_policies.models import HybridDiT
+    from fm_policies.simulators import HybridSimulator
+    from fm_policies.trainers import HybridFlowTrainer
+
+    data, path = WaypointPlans(num_samples=16, T=12), MaskedDiscretePath(5)
+    batch = data.sample(4)
+    assert batch["x1"].shape == (4, 12, 2) and batch["tokens"].shape == (4, 4)
+    assert torch.allclose(batch["x1"][:, 0], batch["obs"], atol=1e-5)  # starts at the observed start
+    model = HybridDiT(T_chunk=12, d_action=2, seq_len=4, vocab_size=5, dim=32, depth=1, heads=2, obs_dim=2)
+    HybridFlowTrainer(data, path, p_uncond=0.1).train(model, num_steps=3, batch_size=8, output_dir=str(tmp_path))
+
+    simulator, ts = HybridSimulator(model.eval(), path, guidance_scale=2.0), torch.linspace(0, 1, 6)
+    noise, masked = torch.randn(4, 12, 2), torch.full((4, 4), 5)
+    x, tokens = simulator.simulate(noise, masked, ts, obs=batch["obs"])
+    assert x.shape == (4, 12, 2) and (tokens < 5).all()
+    x, tokens = simulator.simulate(noise, batch["tokens"], ts, tokens_fixed=True, obs=batch["obs"])
+    assert torch.equal(tokens, batch["tokens"])
+
+
+@pytest.mark.parametrize("obs_mode", ["xattn", "adaln"])
+@pytest.mark.parametrize("time_mode", ["adaln", "token"])
+def test_conditioning_modes(obs_mode, time_mode):
+    from fm_policies.models import HybridDiT
+
+    b, t = 4, torch.rand(4)
+    cond = dict(num_classes=3, obs_dim=10, n_obs_steps=2, obs_mode=obs_mode, time_mode=time_mode)
+    y, obs = torch.randint(0, 3, (b,)), torch.randn(b, 10)
+    chunk = ChunkDiT(T_chunk=6, d_action=3, dim=32, depth=1, heads=2, **cond)
+    assert chunk(torch.randn(b, 6, 3), t, y=y, obs=obs).shape == (b, 6, 3)
+    assert chunk(torch.randn(b, 6, 3), t).shape == (b, 6, 3)  # null label and null observation
+    disc = DiscreteDiT(seq_len=6, vocab_size=5, dim=32, depth=1, heads=2, **cond)
+    assert disc(torch.randint(0, 6, (b, 6)), t, y=y, obs=obs).shape == (b, 6, 5)
+    hybrid = HybridDiT(T_chunk=6, d_action=3, seq_len=4, vocab_size=5, dim=32, depth=1, heads=2, **cond)
+    u, logits = hybrid(torch.randn(b, 6, 3), torch.randint(0, 6, (b, 4)), t, torch.rand(b), y=y, obs=obs)
+    assert u.shape == (b, 6, 3) and logits.shape == (b, 4, 5)
+
+
+def test_checkpoint_weights(tmp_path):
+    from fm_policies.checkpoint import load_weights
+
+    data = GMM(torch.tensor([[2.0, 0.0], [-2.0, 0.0]]), torch.tensor([0.2, 0.2]))
+    trainer = FlowTrainer(data)
+    trainer.train(MLPVectorField(2, hidden_dim=8), num_steps=2, batch_size=8, output_dir=str(tmp_path / "a"))
+    checkpoint = torch.load(trainer.save_checkpoint(1))
+    assert checkpoint["ema"] is not None and checkpoint["model"] is None  # EMA only by default
+    load_weights(MLPVectorField(2, hidden_dim=8), trainer.output_dir)
+
+    trainer.train(MLPVectorField(2, hidden_dim=8), num_steps=2, batch_size=8, output_dir=str(tmp_path / "b"),
+                  save_raw=True)  # fmt: skip
+    load_weights(MLPVectorField(2, hidden_dim=8), trainer.output_dir, ema=False)
+
+
+def test_ot_pair(tmp_path):
+    from fm_policies.paths import ot_pair
+
+    x0, x1 = torch.randn(64, 3, 2), torch.randn(64, 3, 2)
+    paired = ot_pair(x0, x1)
+    assert torch.equal(paired.flatten(1).sort(dim=0).values, x0.flatten(1).sort(dim=0).values)  # a permutation
+    assert (paired - x1).square().sum() < (x0 - x1).square().sum()
+    assert torch.allclose(ot_pair(x1[torch.randperm(64)], x1), x1)  # equal sets are matched exactly
+
+    data = GMM(torch.tensor([[2.0, 0.0], [-2.0, 0.0]]), torch.tensor([0.2, 0.2]))
+    FlowTrainer(data, ot_coupling=True).train(
+        MLPVectorField(2, 8), num_steps=2, batch_size=16, output_dir=str(tmp_path)
+    )
+
+
+def test_animations(tmp_path):
+    plt = pytest.importorskip("matplotlib.pyplot")
+    pytest.importorskip("imageio_ffmpeg")
+    plt.switch_backend("Agg")
+    from fm_policies.policies import soft_mask
+    from fm_policies.viz.animation import animate_flow, animate_policy, animate_unmasking
+
+    animate_flow(torch.randn(4, 3, 2), tmp_path / "points.mp4", labels=torch.tensor([0, 0, 1, 1]))
+    animate_flow(torch.randn(4, 3, 5, 2), tmp_path / "curves.mp4")
+    tokens = torch.tensor([[[5, 5, 5], [1, 5, 5], [1, 2, 3]]])  # 1 sequence, 3 steps, mask token 5
+    animate_unmasking(tokens, 5, tmp_path / "tokens.mp4")
+    animate_policy(torch.randn(4, 2), [torch.randn(6, 2) for _ in range(3)], tmp_path / "policy.mp4",
+                   goal=torch.zeros(2), weight=soft_mask(6, 2, 1))  # fmt: skip
+    assert all((tmp_path / f"{name}.mp4").stat().st_size > 0 for name in ("points", "curves", "tokens", "policy"))
