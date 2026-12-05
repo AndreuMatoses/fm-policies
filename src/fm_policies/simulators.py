@@ -255,7 +255,9 @@ class MaskedDiscreteSimulator(Simulator):
         if self.order == "random":
             reveal = masked & (torch.rand(xt.shape, device=xt.device) < p_reveal)
         else:
-            n_reveal = (p_reveal * masked.sum(dim=-1, keepdim=True)).round()  # b 1
+            # The number of masked tokens follows the schedule: (1 - kappa) L after this step.
+            n_masked_after = ((1 - self.path.kappa(t + h)) * xt.shape[1]).round().unsqueeze(-1)  # b 1
+            n_reveal = masked.sum(dim=-1, keepdim=True) - n_masked_after
             # rank 0 = the most confident masked position
             ranks = confidence.masked_fill(~masked, -1.0).argsort(dim=-1, descending=True).argsort(dim=-1)
             reveal = masked & (ranks < n_reveal)

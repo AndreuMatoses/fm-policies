@@ -208,3 +208,13 @@ def test_animations(tmp_path):
     animate_policy(torch.randn(4, 2), [torch.randn(6, 2) for _ in range(3)], tmp_path / "policy.mp4",
                    goal=torch.zeros(2), weight=soft_mask(6, 2, 1))  # fmt: skip
     assert all((tmp_path / f"{name}.mp4").stat().st_size > 0 for name in ("points", "curves", "tokens", "policy"))
+
+
+def test_confidence_order_follows_the_schedule():
+    """With more steps than tokens, the reveals are still spread over all steps."""
+    net, path = DiscreteDiT(seq_len=10, vocab_size=5, dim=32, depth=1, heads=2).eval(), MaskedDiscretePath(5)
+    simulator = MaskedDiscreteSimulator(net, path, order="confidence")
+    states = simulator.simulate(torch.full((1, 10), 5), torch.linspace(0, 1, 41), return_trajectory=True)
+    revealed = (states[0] != 5).sum(dim=-1)  # after each step
+    expected = (torch.linspace(0, 1, 41) * 10).round()
+    assert (revealed - expected).abs().max() <= 1
