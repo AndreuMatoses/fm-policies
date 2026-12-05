@@ -181,3 +181,12 @@ def test_relative_policy_returns_absolute_actions(policy_cls):
         assert policy.step(moved)["target_pos"].isfinite().all()
     with pytest.raises(AssertionError):
         EnsemblePolicy(net, tf)
+
+
+## Regression tests for the findings of the code review
+
+
+def test_guidance_training_without_class_labels(tmp_path):
+    data = ChunkDataset(point_robot_episodes([make_trajectories("sin", 4, 20)]), T_chunk=8)  # the batch has "y"
+    net = ChunkDiT(**data.transform.model_kwargs(), dim=32, depth=1, heads=2)  # no `num_classes`
+    FlowTrainer(data, p_uncond=0.5).train(net, num_steps=2, batch_size=8, output_dir=str(tmp_path))

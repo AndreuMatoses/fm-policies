@@ -254,7 +254,7 @@ class FlowTrainer(Trainer):
         cond = {k: batch[k].clone() for k in ("y", "obs") if k in batch}
         if self.p_uncond > 0 and cond:
             drop = torch.rand(batch["x1"].shape[0], device=batch["x1"].device) < self.p_uncond  # b
-            if "y" in cond:
+            if "y" in cond and self.model.null_label is not None:  # a model without labels ignores y
                 cond["y"][drop] = self.model.null_label
             if "obs" in cond:
                 cond["obs"][drop] = 0.0
