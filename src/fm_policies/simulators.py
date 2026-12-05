@@ -339,4 +339,11 @@ class HybridSimulator(MaskedDiscreteSimulator):
                 x = x + h * u.float()
             if not tokens_fixed:
                 tokens = self.reveal(tokens, *self.choose(tokens_in, logits), t, h, resample)
+
+        # A grid that ends at t = 1 reveals all tokens. This covers grids that end before it.
+        masked = tokens == self.path.mask_index
+        if masked.any():
+            t = ts[-1].expand(x.shape[0])
+            logits = _guided(self.net, self.guidance_scale, x, tokens, ones if x_fixed else t, t, **cond)[1]
+            tokens = torch.where(masked, self.choose(tokens, logits)[0], tokens)
         return x, tokens

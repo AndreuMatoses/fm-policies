@@ -218,3 +218,13 @@ def test_confidence_order_follows_the_schedule():
     revealed = (states[0] != 5).sum(dim=-1)  # after each step
     expected = (torch.linspace(0, 1, 41) * 10).round()
     assert (revealed - expected).abs().max() <= 1
+
+
+def test_hybrid_fills_the_last_masks():
+    from fm_policies.models import HybridDiT
+    from fm_policies.simulators import HybridSimulator
+
+    net = HybridDiT(T_chunk=6, d_action=2, seq_len=8, vocab_size=5, dim=32, depth=1, heads=2).eval()
+    simulator = HybridSimulator(net, MaskedDiscretePath(5))
+    _, tokens = simulator.simulate(torch.randn(4, 6, 2), torch.full((4, 8), 5), torch.linspace(0, 0.8, 6))
+    assert (tokens < 5).all()
