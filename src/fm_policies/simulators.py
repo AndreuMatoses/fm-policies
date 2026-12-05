@@ -82,9 +82,15 @@ class InpaintODE(ODE):
     """Soft replacement inpainting: pulls a part of the sample to a known target.
 
     u = w u_t(xt | target) + (1 - w) u_base, with a weight w in [0, 1] for each element. At w = 1
-    the element follows the conditional path to the target. This is the replacement method of
-    Diffuser (Janner et al. 2022, https://arxiv.org/abs/2205.09991). Weights between 0 and 1 are a
-    heuristic blend. It is not the guidance of Real-Time Chunking (see `policies.RTCPolicy`).
+    the element follows the noised path to the target, as in the imputation method of Song et al.
+    2021 (https://arxiv.org/abs/2011.13456), here with one fixed noise sample.
+
+    Weights between 0 and 1 are a heuristic blend, and its strength depends on the number of
+    steps: with w = 0.5 the element moves 82 % of the way to the target in 10 Euler steps and
+    98 % in 1000. It is not the guidance of Real-Time Chunking (see `policies.RTCPolicy`).
+
+    Use it with the Euler simulators. The target field is singular at t = 1, where the second
+    evaluation of `HeunSimulator` is.
     """
 
     def __init__(self, base: ODE, path: GaussianPath):
@@ -109,8 +115,9 @@ class LangevinFlowSDE(SDE):
 
         dX = [u_t(X) + (sigma_t^2 / 2) score_t(X)] dt + sigma_t dW
 
-    The score comes from the vector field (Gaussian paths only). The noise level is
-    sigma_t = sigma * beta_t, which goes to zero at t = 1 where the score is singular.
+    The score comes from the vector field. This needs a Gaussian path with noise that is
+    independent of the data, so it is not exact for a model trained with `ot_coupling`. The noise
+    level is sigma_t = sigma * beta_t, which goes to zero at t = 1 where the score is singular.
     sigma = 0 gives the ODE.
     """
 

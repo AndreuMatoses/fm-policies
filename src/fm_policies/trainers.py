@@ -289,8 +289,9 @@ class MaskedDiscreteFlowTrainer(Trainer):
         - data: sampler of the batch dict, with "x1": b L (long).
         - path: `MaskedDiscretePath`.
         - p_uncond: as in `FlowTrainer`.
-        - token_weights: optional S weights, one for each token class. Use it to reduce the weight
-          of a frequent pad or end token.
+        - token_weights: optional S weights, one for each token class. They change what the model
+          learns: its prediction becomes proportional to weight * probability, so the sampler
+          makes a token with a small weight too rarely. Use them only if you want that.
     """
 
     def __init__(self, data, path: MaskedDiscretePath, p_uncond: float = 0.0,

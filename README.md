@@ -183,8 +183,11 @@ The episodes and the output of the policy stay absolute: the dataset converts ea
 and the policy converts its output back with the current observation.
 
 - Absolute fits a fixed base with observations in the base frame. It has no drift.
-- Relative to the chunk start fits a wrist camera, a mobile base, or data from several robots,
-  because the policy does not depend on where the base is ([UMI](https://arxiv.org/abs/2402.10329)).
+- Relative to the chunk start fits a wrist camera, a mobile base, or data from several robots.
+  With `relative_frame`, the actions do not depend on where the base is
+  ([UMI](https://arxiv.org/abs/2402.10329)). Without it, they still depend on the direction of the
+  base axes. For a policy that is fully independent of the base, the observation must also have
+  no absolute poses.
   All actions of a chunk have the same reference, so the errors do not add up as they do with
   step-to-step deltas.
 
@@ -222,7 +225,7 @@ Comments are short. Docstrings give tensor shapes. A method that comes from a pa
 - Diffusion Policy: Chi et al. 2023, https://arxiv.org/abs/2303.04137
 - Confidence-order sampling (MaskGIT): Chang et al. 2022, https://arxiv.org/abs/2202.04200
 - Real-time chunking: Black et al. 2025, https://arxiv.org/abs/2506.07339
-- Replacement inpainting (Diffuser): Janner et al. 2022, https://arxiv.org/abs/2205.09991
+- Replacement inpainting (imputation): Song et al. 2021, https://arxiv.org/abs/2011.13456
 - Temporal ensemble (ACT): Zhao et al. 2023, https://arxiv.org/abs/2304.13705
 - 6D rotations: Zhou et al. 2019, https://arxiv.org/abs/1812.07035
 

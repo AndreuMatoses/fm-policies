@@ -236,7 +236,8 @@ class EnsemblePolicy(RecedingPolicy):
 
     It samples a chunk at each control step. The action is the weighted mean of what all the
     chunks of the last T_chunk steps predict for the current step, with weight exp(-m i), where
-    i = 0 is the oldest chunk. A larger `m` gives a smoother, less reactive motion.
+    i = 0 is the oldest chunk. `m = 0` is the plain mean, which is the smoothest. A larger `m`
+    gives more weight to the old chunks, so the policy reacts later to a new observation.
     """
 
     def __init__(self, net, transform, *, m: float = 0.1, **kwargs):

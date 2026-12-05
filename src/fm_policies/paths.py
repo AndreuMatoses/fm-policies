@@ -25,7 +25,9 @@ def ot_pair(x0: torch.Tensor, x1: torch.Tensor) -> torch.Tensor:
     batch x1 (x0[i] is paired with x1[i]). The paths then cross less, which makes the flow straighter.
 
     With conditioning (y, obs), the pairing makes the noise of a sample depend on its condition.
-    Sampling from independent noise then does not match the training exactly.
+    Sampling from independent noise then does not match the training exactly. The pairing also
+    makes the noise depend on the data, so `score_from_vector_field` and the SDE sampler are not
+    exact for a model trained with it.
     """
     from scipy.optimize import linear_sum_assignment
 
