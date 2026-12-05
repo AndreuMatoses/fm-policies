@@ -9,6 +9,7 @@ B environments in one batch; a single robot is B = 1.
     action = policy.step(raw_obs)   # {name: B d} in, {name: B d} out
 """
 
+import copy
 from time import perf_counter
 
 import torch
@@ -42,7 +43,7 @@ class RecedingPolicy:
         assert simulator in ("ode", "sde")
         self.net = net
         self.device = next(net.parameters()).device
-        self.transform = transform.to(self.device)
+        self.transform = copy.deepcopy(transform).to(self.device)  # the copy leaves the dataset where it is
         self.batch_size = batch_size
         self.n_action_exec = n_action_exec or transform.T_chunk
         assert 1 <= self.n_action_exec <= transform.T_chunk
@@ -86,6 +87,7 @@ class RecedingPolicy:
             self._reference = None  # observed pose at the start of the current chunk (relative actions)
         else:
             assert self._k % self.n_action_exec == 0, "a masked reset is only valid at a replan step"
+            mask = mask.to(self.device)
             self._reset_mask = mask if self._reset_mask is None else self._reset_mask | mask
         return self
 
@@ -210,7 +212,7 @@ class RTCPolicy(RecedingPolicy):
         if mask is None:
             self._valid = torch.zeros(self.batch_size, dtype=torch.bool, device=self.device)
         else:
-            self._valid = self._valid & ~mask  # the previous chunk is from the old episode
+            self._valid = self._valid & ~mask.to(self.device)  # the previous chunk is from the old episode
         return self
 
     def _sample_chunk(self) -> torch.Tensor:

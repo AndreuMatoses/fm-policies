@@ -186,6 +186,35 @@ def test_relative_policy_returns_absolute_actions(policy_cls):
 ## Regression tests for the findings of the code review
 
 
+def relative_policy(policy_cls, **kwargs):
+    data = ChunkDataset(robot_episodes(), T_chunk=8, n_obs_steps=2, raw_fields=("phase", "gripper"), **RELATIVE)
+    net = ChunkDiT(**data.transform.model_kwargs(), dim=32, depth=1, heads=2).eval()
+    quat = torch.nn.functional.normalize(torch.randn(2, 4), dim=-1)
+    obs = {"tcp_pos": torch.randn(2, 3), "tcp_quat": quat, "phase": torch.ones(2, 1)}
+    return policy_cls(net, data.transform, batch_size=2, n_action_exec=3, **kwargs), obs
+
+
+def test_reference_does_not_follow_the_observation_buffer():
+    policy, obs = relative_policy(RecedingPolicy, num_steps=3)
+    policy.step(obs)
+    plan = policy.plan()["target_pos"].clone()
+    obs["tcp_pos"] += 10.0  # an environment that writes its new state into the same tensor
+    assert torch.allclose(policy.plan()["target_pos"], plan)
+
+
+def test_returned_action_is_not_a_view_of_the_chunk():
+    policy, obs = relative_policy(RecedingPolicy, num_steps=3)
+    chunk = policy.step(obs) and policy._chunk.clone()
+    policy.plan()["gripper"].zero_()  # a raw field, changed in place by the caller
+    assert torch.equal(policy._chunk, chunk)
+
+
+def test_policy_does_not_move_the_transform_of_the_dataset():
+    data = ChunkDataset(point_robot_episodes([make_trajectories("sin", 4, 20)]), T_chunk=8)
+    net = ChunkDiT(**data.transform.model_kwargs(), dim=32, depth=1, heads=2).eval()
+    assert RecedingPolicy(net, data.transform).transform is not data.transform
+
+
 def test_constant_signal_is_only_centered():
     episodes = robot_episodes()
     for episode in episodes:

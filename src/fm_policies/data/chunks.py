@@ -49,6 +49,7 @@ class ChunkTransform(nn.Module):
         self.relative = relative or {}
         self.relative_frame = relative_frame
         self.meta = meta or {}
+        self.register_buffer("_anchor", torch.zeros(()), persistent=False)  # follows `.to(device)`
         self.set_stats(stats)
 
     def set_stats(self, stats: dict):
@@ -96,7 +97,7 @@ class ChunkTransform(nn.Module):
 
     def encode(self, group: str, raw: dict) -> torch.Tensor:
         """Named physical signals {name: ... d_raw} -> one model vector ... d."""
-        device = next(self.buffers()).device if len(self._buffers) else None
+        device = self._anchor.device
         parts = []
         for name, _, kind in self.fields[group]:
             x = torch.as_tensor(raw[name], dtype=torch.float32, device=device)
@@ -119,6 +120,8 @@ class ChunkTransform(nn.Module):
             elif kind == "normalize":
                 key = f"{group}/{name}"
                 part = part * getattr(self, self._stat(key, "std")) + getattr(self, self._stat(key, "mean"))
+            else:
+                part = part.clone()  # not a view of x
             out[name] = part
         return out
 
@@ -176,8 +179,10 @@ class ChunkTransform(nn.Module):
     def reference(self, raw_obs: dict, batch_size: int) -> dict:
         """The observation fields that the relative actions need, as tensors {name: B d}."""
         names = {*self.relative.values(), *([self.relative_frame] if self.relative_frame else [])}
-        device = next(self.buffers()).device if len(self._buffers) else None
-        return {n: torch.as_tensor(raw_obs[n], dtype=torch.float32, device=device).view(batch_size, -1) for n in names}
+        device = self._anchor.device
+        # The copy keeps the reference fixed if the caller changes its observation tensors in place.
+        return {n: torch.as_tensor(raw_obs[n], dtype=torch.float32, device=device).reshape(batch_size, -1).clone()
+                for n in names}  # fmt: skip
 
     def rebase(self, chunk: torch.Tensor, old_obs: dict, new_obs: dict) -> torch.Tensor:
         """A model chunk that is relative to `old_obs` -> the same motion relative to `new_obs`."""
