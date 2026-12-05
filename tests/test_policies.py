@@ -209,6 +209,15 @@ def test_returned_action_is_not_a_view_of_the_chunk():
     assert torch.equal(policy._chunk, chunk)
 
 
+def test_rtc_with_sde_keeps_the_frozen_actions():
+    policy, obs = relative_policy(RTCPolicy, num_steps=5, inference_delay=2, simulator="sde")
+    for _ in range(3):
+        policy.step(obs)
+    previous = policy.plan()["target_pos"].clone()
+    policy.step(obs)  # replan: the first 2 actions are the actions 3 and 4 of the previous chunk
+    assert torch.allclose(policy.plan()["target_pos"][:, :2], previous[:, 3:5], atol=1e-4)
+
+
 def test_policy_does_not_move_the_transform_of_the_dataset():
     data = ChunkDataset(point_robot_episodes([make_trajectories("sin", 4, 20)]), T_chunk=8)
     net = ChunkDiT(**data.transform.model_kwargs(), dim=32, depth=1, heads=2).eval()

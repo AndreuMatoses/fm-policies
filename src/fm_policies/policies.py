@@ -216,16 +216,19 @@ class RTCPolicy(RecedingPolicy):
         return self
 
     def _sample_chunk(self) -> torch.Tensor:
-        if self._valid.any():
-            # Previous chunk moved to the time of the new one. The tail has weight 0.
-            target = torch.roll(self._chunk, -self.n_action_exec, dims=1)
-            if self.transform.relative:  # express it relative to the new start pose
-                target = self.transform.rebase(target, self._previous_reference, self._reference)
-            self.ode.set_inpaint(target, self._weight * self._valid.view(-1, 1, 1))
-        else:
+        if not self._valid.any():
             self.ode.set_inpaint(None, None)
+            self._valid[:] = True
+            return super()._sample_chunk()
+        # Previous chunk moved to the time of the new one. The tail has weight 0.
+        target = torch.roll(self._chunk, -self.n_action_exec, dims=1)
+        if self.transform.relative:  # express it relative to the new start pose
+            target = self.transform.rebase(target, self._previous_reference, self._reference)
+        weight = self._weight * self._valid.view(-1, 1, 1)
+        self.ode.set_inpaint(target, weight)
         self._valid[:] = True
-        return super()._sample_chunk()
+        # The ODE reaches the target exactly where the weight is 1. The SDE adds noise there.
+        return torch.where(weight == 1, target, super()._sample_chunk())
 
 
 class EnsemblePolicy(RecedingPolicy):
