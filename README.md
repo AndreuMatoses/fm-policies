@@ -90,8 +90,7 @@ action = policy.step({"state": state, "goal": goal})  # {name: B d} in, {name: B
 | `y` | class label (long) |
 | `obs` | flat observation vector |
 
-The course notes write `z` for `x1` and `x` for `xt`. Diffusion papers use the opposite index
-(`x0` is data there).
+Diffusion papers use the opposite index: there, `x0` is the data.
 
 Shape comments use these letters: `b` batch, `T` chunk steps, `d_a` action dimension, `d_o`
 observation dimension, `n` tokens, `d` model width, `L` sequence length, `S` vocabulary size.
