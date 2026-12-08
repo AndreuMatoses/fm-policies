@@ -7,9 +7,18 @@ It has continuous flow matching (ODE and SDE sampling), masked discrete flow mat
 real-time chunking, temporal ensemble). The code is short on purpose. Read it, copy from it and
 change it.
 
-The core follows the notes and the lab code of Holderrieth and Erives,
-[An Introduction to Flow Matching and Diffusion Models](https://arxiv.org/abs/2506.02070)
-([labs](https://github.com/eje24/iap-diffusion-labs)). Read the notes first if the method is new to you.
+Where the code comes from:
+
+- Some of the basic flow matching parts (the probability paths, the simulators, the base of the
+  training loop, and the DiT, VAE and U-Net blocks) are adapted from the lab code of Holderrieth
+  and Erives, [An Introduction to Flow Matching and Diffusion Models](https://arxiv.org/abs/2506.02070)
+  ([labs](https://github.com/eje24/iap-diffusion-labs)). Read these notes first if flow matching is
+  new to you.
+- The hybrid flow matching code (`HybridDiT`, `HybridFlowTrainer`, `HybridSimulator`) implements
+  the method of Redondo Garcia, Matoses Gimenez and Alonso-Mora,
+  [Learning Task and Motion Plans from Real Demonstrations with Hybrid Flow Matching](https://arxiv.org/abs/2610.04771).
+- The other parts are written for this library: the chunk policies, the data transform and the
+  dataset, relative actions, masked discrete flow matching, and the examples.
 
 ## Install
 
