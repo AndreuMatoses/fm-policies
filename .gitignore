@@ -13,3 +13,6 @@ wheels/
 /runs/
 /wandb/
 /data/
+
+# lecture slides (local only)
+/slides_lecture/
