@@ -13,29 +13,32 @@ from collections.abc import Callable
 import torch
 from tqdm import tqdm
 
+from fm_policies.models import drops_obs
 from fm_policies.paths import GaussianPath, MaskedDiscretePath, expand_t
-
-
-def _cat_null(net, y: torch.Tensor | None, obs: torch.Tensor | None) -> dict:
-    """Conditioning for one pass of size 2b: the conditional inputs, then the null inputs."""
-    cond = {}
-    if y is not None:
-        cond["y"] = torch.cat([y, torch.full_like(y, net.null_label)])
-    if obs is not None:
-        cond["obs"] = torch.cat([obs, torch.zeros_like(obs)])
-    return cond
 
 
 def _guided(net, guidance_scale: float, *inputs, y=None, obs=None):
     """Network output with classifier-free guidance: (1 - w) out_null + w out_cond.
 
+    The null pass has the null label in place of y. The observation stays, unless the model has a
+    "no observation" token (`null_obs=True`); then the null pass drops the observation too.
     `inputs` are the positional inputs of the network (the state and the time). The output can be
     one tensor or a tuple of tensors.
     """
-    if guidance_scale == 1.0:
-        cond = {k: v for k, v in (("y", y), ("obs", obs)) if v is not None}
+    cond = {k: v for k, v in (("y", y), ("obs", obs)) if v is not None}
+    drop_y = y is not None and getattr(net, "null_label", None) is not None
+    drop_obs = obs is not None and drops_obs(net)
+    if guidance_scale == 1.0 or not (drop_y or drop_obs):  # one pass: no guidance, or nothing to drop
         return net(*inputs, **cond)
-    out = net(*(torch.cat([v, v]) for v in inputs), **_cat_null(net, y, obs))
+
+    # One pass of size 2b: the conditional inputs, then the null inputs.
+    b = inputs[0].shape[0]
+    cond = {k: torch.cat([v, v]) for k, v in cond.items()}
+    if drop_y:
+        cond["y"][b:] = net.null_label
+    if drop_obs:
+        cond["obs_drop"] = torch.arange(2 * b, device=obs.device) >= b
+    out = net(*(torch.cat([v, v]) for v in inputs), **cond)
 
     def mix(o):
         out_cond, out_null = o.chunk(2)
@@ -67,7 +70,8 @@ class VectorFieldODE(ODE):
     """dx/dt = u_t(xt | y, obs), with classifier-free guidance (Ho & Salimans 2022,
     https://arxiv.org/abs/2207.12598): u = (1 - w) u_null + w u_cond.
 
-    The null input is `net.null_label` for y and zeros for obs. At w = 1 the null pass is skipped.
+    The null pass has `net.null_label` in place of y, and the same observation (see `_guided`).
+    At w = 1, and for a model with nothing to drop, there is only one pass.
     """
 
     def __init__(self, net, guidance_scale: float = 1.0):

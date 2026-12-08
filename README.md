@@ -94,10 +94,12 @@ a `"mask"`, the loss ignores the positions where it is 0.
 `y` and `obs` are the two conditioning inputs. `y` is a discrete label: what to do (a skill, a
 digit, a motion style). `obs` is a continuous vector: the situation (robot state, object poses).
 
-Class labels: a model with `num_classes=K` keeps one more embedding for the null label
-(`model.null_label = K`). `y=None` means the null label, and `obs=None` means an observation of
-zeros. Classifier-free guidance uses these as the unconditional input: train with `p_uncond > 0`,
-then sample with `guidance_scale > 1`.
+Classifier-free guidance: train with `p_uncond > 0`, then sample with `guidance_scale > 1`. The
+library drops only the label for this, and the observation is always given. A model with
+`num_classes=K` keeps one more embedding for the null label (`model.null_label = K`), and `y=None`
+means the null label. If you also want guidance on the observation, build the model with
+`null_obs=True`: it then learns a "no observation" token, and the trainer and the samplers drop
+the observation together with the label.
 
 How the conditioning enters a DiT (arguments of `Conditioner`, accepted by `ChunkDiT`,
 `DiscreteDiT` and `HybridDiT`):
@@ -106,6 +108,7 @@ How the conditioning enters a DiT (arguments of `Conditioner`, accepted by `Chun
 | --- | --- | --- |
 | `obs_mode` | `"xattn"`: one token per observation field per history step, read by cross-attention | `"adaln"`: one vector through AdaLN |
 | `time_mode` | `"adaln"`: time and label through AdaLN | `"token"`: time and label as cross-attention tokens |
+| `null_obs` | `False`: the observation is never dropped | `True`: a learned "no observation" token, for guidance on the observation |
 
 Checkpoints: `step_XXXXXX.pt` holds the EMA weights, which are the weights to sample from.
 `train(save_raw=True)` adds the raw weights. `load_weights(model, run_dir, ema=True)` selects.

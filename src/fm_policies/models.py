@@ -9,10 +9,12 @@ The two conditioning inputs:
     - `obs` is a continuous observation vector, b d_o: the situation (robot state, object poses).
 A model can use one of them, both, or none.
 
-Class labels: a model built with `num_classes=K` accepts labels 0..K-1 and keeps one more
-embedding for the null label `model.null_label = K`. `y=None` means the null label, and `obs=None`
-means an observation of zeros. These null inputs are what classifier-free guidance (CFG) uses as
-the unconditional input.
+Classifier-free guidance (CFG) needs a model that also works without a conditioning input. The
+library drops only the label for this. The observation is always given.
+    - A model built with `num_classes=K` accepts labels 0..K-1 and keeps one more embedding for the
+      null label `model.null_label = K`. `y=None` means the null label.
+    - A model built with `null_obs=True` also learns a "no observation" token. The trainer and
+      the guidance then drop the observation too, with the mask `obs_drop` (b, bool).
 """
 
 import torch
@@ -38,11 +40,14 @@ class Conditioner(nn.Module):
           choice (DiT, https://arxiv.org/abs/2212.09748; DiT-Block Policy,
           https://arxiv.org/abs/2410.10088). "token" makes them cross-attention tokens, as in the
           transformer of Diffusion Policy (https://arxiv.org/abs/2303.04137).
+        - null_obs: learn a "no observation" token, which replaces the observation of the samples
+          in `obs_drop`. Guidance can then also drop the observation (see the module docstring).
         - n_times: number of flow times (`HybridDiT` has two).
     """
 
     def __init__(self, dim: int, num_classes: int | None = None, obs_dim: int | None = None, obs_mode: str = "xattn",
-                 obs_slices: list | None = None, n_obs_steps: int = 1, time_mode: str = "adaln", n_times: int = 1):  # fmt: skip
+                 obs_slices: list | None = None, n_obs_steps: int = 1, time_mode: str = "adaln",
+                 null_obs: bool = False, n_times: int = 1):  # fmt: skip
         super().__init__()
         assert obs_mode in ("xattn", "adaln") and time_mode in ("adaln", "token")
         self.dim, self.null_label, self.obs_dim, self.time_mode = dim, num_classes, obs_dim, time_mode
@@ -56,40 +61,54 @@ class Conditioner(nn.Module):
         elif obs_dim is not None:
             slices = obs_slices or [("obs", 0, obs_dim // n_obs_steps)]
             self.obs_tokenizer = ObsTokenizer(slices, n_obs_steps, dim)
+        self.null_obs = nn.Parameter(0.02 * torch.randn(dim)) if null_obs else None
         self.has_tokens = self.obs_tokenizer is not None or time_mode == "token"
 
-    def _null(self, t: torch.Tensor, y: torch.Tensor | None, obs: torch.Tensor | None):
-        """Replaces a missing label or observation by its null input."""
+    def _null(self, t: torch.Tensor, y, obs, obs_drop):
+        """Replaces a missing label by the null label, and a missing observation by "all dropped"."""
         if y is None and self.y_embedder is not None:
             y = torch.full_like(t, self.null_label, dtype=torch.long)
         if obs is None and self.obs_dim is not None:
             obs = torch.zeros(t.shape[0], self.obs_dim, device=t.device)
-        return y, obs
+            obs_drop = torch.ones(t.shape[0], dtype=torch.bool, device=t.device)
+        return y, obs, obs_drop
 
-    def vector(self, t: torch.Tensor, y: torch.Tensor | None = None, obs: torch.Tensor | None = None) -> torch.Tensor:
-        """AdaLN vector. t: b, y: b (long), obs: b d_o -> c: b d"""
-        y, obs = self._null(t, y, obs)
+    def _drop(self, embedded: torch.Tensor, obs_drop: torch.Tensor | None) -> torch.Tensor:
+        """Puts the "no observation" token in place of the embedded observation (b ... d) of the dropped samples."""
+        if self.null_obs is None or obs_drop is None:
+            return embedded
+        return torch.where(obs_drop.view(-1, *[1] * (embedded.dim() - 1)), self.null_obs.to(embedded.dtype), embedded)
+
+    def vector(self, t: torch.Tensor, y: torch.Tensor | None = None, obs: torch.Tensor | None = None,
+               obs_drop: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
+        """AdaLN vector. t: b, y: b (long), obs: b d_o, obs_drop: b (bool) -> c: b d"""
+        y, obs, obs_drop = self._null(t, y, obs, obs_drop)
         c = torch.zeros(t.shape[0], self.dim, device=t.device)
         if self.time_mode == "adaln":
             c = c + self.time_embedder(t)
             if self.y_embedder is not None:
                 c = c + self.y_embedder(y)
         if self.obs_embedder is not None:
-            c = c + self.obs_embedder(obs)
+            c = c + self._drop(self.obs_embedder(obs), obs_drop)
         return c
 
-    def tokens(self, times: list[torch.Tensor], y: torch.Tensor | None = None,
-               obs: torch.Tensor | None = None) -> torch.Tensor | None:  # fmt: skip
+    def tokens(self, times: list[torch.Tensor], y: torch.Tensor | None = None, obs: torch.Tensor | None = None,
+               obs_drop: torch.Tensor | None = None) -> torch.Tensor | None:  # fmt: skip
         """Cross-attention tokens b k d, or None if `has_tokens` is False. times: list of b."""
-        y, obs = self._null(times[0], y, obs)
+        y, obs, obs_drop = self._null(times[0], y, obs, obs_drop)
         tokens = []
         if self.obs_tokenizer is not None:
-            tokens.append(self.obs_tokenizer(obs))  # b k d
+            tokens.append(self._drop(self.obs_tokenizer(obs), obs_drop))  # b k d
         if self.time_mode == "token":
             tokens.append(torch.stack([self.time_embedder(t) for t in times], dim=1) + self.time_type)  # b n_times d
             if self.y_embedder is not None:
                 tokens.append(self.y_embedder(y)[:, None])  # b 1 d
         return torch.cat(tokens, dim=1) if tokens else None
+
+
+def drops_obs(model) -> bool:
+    """True if the model has a "no observation" token, so that guidance also drops the observation."""
+    return getattr(getattr(model, "conditioner", None), "null_obs", None) is not None
 
 
 class MLPVectorField(nn.Module):
@@ -144,7 +163,7 @@ class ChunkDiT(nn.Module):
     """DiT vector field for action chunks, with one token for each time step.
 
     `conditioning` are the arguments of `Conditioner`: `num_classes`, `obs_dim`, `obs_mode`,
-    `obs_slices`, `n_obs_steps`, `time_mode`. By default the layers cross-attend to the
+    `obs_slices`, `n_obs_steps`, `time_mode`, `null_obs`. By default the layers cross-attend to the
     observation tokens, and the time goes through AdaLN.
     """
 
@@ -159,12 +178,12 @@ class ChunkDiT(nn.Module):
         )
         self.out_proj = nn.Sequential(nn.RMSNorm(dim, elementwise_affine=False), MLP([dim, 4 * dim, d_action]))
 
-    def forward(
-        self, xt: torch.Tensor, t: torch.Tensor, y: torch.Tensor | None = None, obs: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """xt: b T d_a, t: b, y: b (long), obs: b d_o -> u: b T d_a"""
+    def forward(self, xt: torch.Tensor, t: torch.Tensor, y: torch.Tensor | None = None,
+                obs: torch.Tensor | None = None, obs_drop: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
+        """xt: b T d_a, t: b, y: b (long), obs: b d_o, obs_drop: b (bool) -> u: b T d_a"""
+        cond = (y, obs, obs_drop)
         x = self.in_proj(xt)  # b T d
-        x = self.dit(x, self.conditioner.vector(t, y, obs), self.conditioner.tokens([t], y, obs))
+        x = self.dit(x, self.conditioner.vector(t, *cond), self.conditioner.tokens([t], *cond))
         return self.out_proj(x)
 
 
@@ -186,12 +205,12 @@ class DiscreteDiT(nn.Module):
         self.dit = DiffusionTransformer(depth, seq_len, dim, heads, cross_attn=self.conditioner.has_tokens)
         self.head = nn.Sequential(nn.RMSNorm(dim, elementwise_affine=False), nn.Linear(dim, vocab_size))
 
-    def forward(
-        self, xt: torch.Tensor, t: torch.Tensor, y: torch.Tensor | None = None, obs: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """xt: b L (long), t: b, y: b (long), obs: b d_o -> logits: b L S"""
+    def forward(self, xt: torch.Tensor, t: torch.Tensor, y: torch.Tensor | None = None,
+                obs: torch.Tensor | None = None, obs_drop: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
+        """xt: b L (long), t: b, y: b (long), obs: b d_o, obs_drop: b (bool) -> logits: b L S"""
+        cond = (y, obs, obs_drop)
         x = self.tok_embed(xt)  # b L d
-        x = self.dit(x, self.conditioner.vector(t, y, obs), self.conditioner.tokens([t], y, obs))
+        x = self.dit(x, self.conditioner.vector(t, *cond), self.conditioner.tokens([t], *cond))
         return self.head(x)
 
 
@@ -230,14 +249,15 @@ class HybridDiT(nn.Module):
         t_d: torch.Tensor,
         y: torch.Tensor | None = None,
         obs: torch.Tensor | None = None,
+        obs_drop: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """xt: b T d_a, tokens: b L (long), t: b, t_d: b -> u: b T d_a, logits: b L S"""
-        T, L = xt.shape[1], tokens.shape[1]
+        T, L, cond = xt.shape[1], tokens.shape[1], (y, obs, obs_drop)
         x = torch.cat([self.in_proj(xt) + self.type_embed[0], self.tok_embed(tokens) + self.type_embed[1]], dim=1)
         # With the time in AdaLN, each group is modulated by its own time.
         c = torch.cat(
-            [self.conditioner.vector(t, y, obs)[:, None].expand(-1, T, -1),
-             self.conditioner.vector(t_d, y, obs)[:, None].expand(-1, L, -1)], dim=1
+            [self.conditioner.vector(t, *cond)[:, None].expand(-1, T, -1),
+             self.conditioner.vector(t_d, *cond)[:, None].expand(-1, L, -1)], dim=1
         )  # b (T + L) d  # fmt: skip
-        x = self.dit(x, c, self.conditioner.tokens([t, t_d], y, obs))
+        x = self.dit(x, c, self.conditioner.tokens([t, t_d], *cond))
         return self.out_proj(x[:, :T]), self.head(x[:, T:])

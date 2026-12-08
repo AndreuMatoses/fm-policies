@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
 
+from fm_policies.models import drops_obs
 from fm_policies.paths import GaussianPath, MaskedDiscretePath, ot_pair
 
 
@@ -226,8 +227,9 @@ class FlowTrainer(Trainer):
     Args:
         - data: sampler of the batch dict (see the module docstring).
         - path: the probability path, `LinearPath()` by default.
-        - p_uncond: probability to replace the conditioning by the null input (y = null label,
-          obs = zeros). Necessary for classifier-free guidance at sampling time; 0 = off.
+        - p_uncond: probability to replace the label by the null label. Necessary for
+          classifier-free guidance at sampling time; 0 = off. The observation is not dropped,
+          unless the model has `null_obs=True`.
         - t_sampling: "uniform", or "logit_normal" which puts more samples near t = 0.5
           (Esser et al. 2024, https://arxiv.org/abs/2403.03206).
         - ot_coupling: pair the noise and the data of each batch with `paths.ot_pair`.
@@ -250,14 +252,16 @@ class FlowTrainer(Trainer):
         return torch.rand(batch_size, device=device)
 
     def drop_conditioning(self, batch: dict) -> dict:
-        """Replaces y and obs by the null input for a random part of the batch (CFG training)."""
-        cond = {k: batch[k].clone() for k in ("y", "obs") if k in batch}
-        if self.p_uncond > 0 and cond:
+        """The conditioning of a training batch, with the label replaced by the null label for a
+        random part of the batch (CFG training). The observation stays. Only if the model has a
+        "no observation" token, those samples also drop the observation (`obs_drop`)."""
+        cond = {k: batch[k] for k in ("y", "obs") if k in batch}
+        if self.p_uncond > 0:
             drop = torch.rand(batch["x1"].shape[0], device=batch["x1"].device) < self.p_uncond  # b
             if "y" in cond and self.model.null_label is not None:  # a model without labels ignores y
-                cond["y"][drop] = self.model.null_label
-            if "obs" in cond:
-                cond["obs"][drop] = 0.0
+                cond["y"] = torch.where(drop, self.model.null_label, cond["y"])
+            if "obs" in cond and drops_obs(self.model):
+                cond["obs_drop"] = drop
         return cond
 
     def loss(self, batch: dict, model: nn.Module, train: bool) -> torch.Tensor:

@@ -228,3 +228,49 @@ def test_hybrid_fills_the_last_masks():
     simulator = HybridSimulator(net, MaskedDiscretePath(5))
     _, tokens = simulator.simulate(torch.randn(4, 6, 2), torch.full((4, 8), 5), torch.linspace(0, 0.8, 6))
     assert (tokens < 5).all()
+
+
+## Classifier-free guidance: only the label is dropped, unless the model has a "no observation" token
+
+
+def random_chunk_model(**conditioning):
+    """A ChunkDiT with random weights. The default start values make it ignore its conditioning."""
+    net = ChunkDiT(T_chunk=6, d_action=3, dim=32, depth=1, heads=2, obs_dim=5, **conditioning).eval()
+    for p in net.parameters():
+        torch.nn.init.normal_(p, std=0.2)
+    return net
+
+
+@pytest.mark.parametrize("obs_mode", ["xattn", "adaln"])
+def test_guidance_keeps_the_observation(obs_mode):
+    net = random_chunk_model(num_classes=3, obs_mode=obs_mode)
+    xt, t, y, obs = torch.randn(4, 6, 3), torch.rand(4), torch.randint(0, 3, (4,)), torch.randn(4, 5)
+    guided = VectorFieldODE(net, 2.5).drift_coefficient(xt, t, y=y, obs=obs)
+    expected = -1.5 * net(xt, t, obs=obs) + 2.5 * net(xt, t, y=y, obs=obs)  # the null pass has the same obs
+    assert torch.allclose(guided, expected, atol=1e-4)
+    # Without a label there is nothing to drop, so guidance does nothing.
+    assert torch.allclose(VectorFieldODE(net, 2.5).drift_coefficient(xt, t, obs=obs), net(xt, t, obs=obs), atol=1e-5)
+
+    trainer = FlowTrainer(None, p_uncond=1.0)
+    trainer.model = net
+    cond = trainer.drop_conditioning({"x1": xt, "y": y, "obs": obs})
+    assert (cond["y"] == net.null_label).all() and torch.equal(cond["obs"], obs) and "obs_drop" not in cond
+
+
+@pytest.mark.parametrize("obs_mode", ["xattn", "adaln"])
+def test_null_observation_token(obs_mode):
+    net = random_chunk_model(obs_mode=obs_mode, null_obs=True)
+    xt, t, obs, other = torch.randn(4, 6, 3), torch.rand(4), torch.randn(4, 5), torch.randn(4, 5)
+    drop = torch.tensor([True, False, True, False])
+    out, out_other = net(xt, t, obs=obs, obs_drop=drop), net(xt, t, obs=other, obs_drop=drop)
+    assert torch.allclose(out[drop], out_other[drop], atol=1e-5)  # a dropped sample does not see its observation
+    assert not torch.allclose(out[~drop], out_other[~drop], atol=1e-3)
+    assert torch.allclose(net(xt, t)[drop], out[drop], atol=1e-5)  # obs=None is "no observation" for all
+
+    # Guidance now also works without labels: the null pass has no observation.
+    guided = VectorFieldODE(net, 2.0).drift_coefficient(xt, t, obs=obs)
+    assert torch.allclose(guided, 2.0 * net(xt, t, obs=obs) - net(xt, t), atol=1e-4)
+
+    trainer = FlowTrainer(None, p_uncond=1.0)
+    trainer.model = net
+    assert trainer.drop_conditioning({"x1": xt, "obs": obs})["obs_drop"].all()

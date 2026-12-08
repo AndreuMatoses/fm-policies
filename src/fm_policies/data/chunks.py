@@ -243,7 +243,7 @@ class ChunkDataset(DataSampler):
         self.num_classes = max(int(ep.get("label", 0)) for ep in episodes) + 1
 
         order = np.random.default_rng(seed).permutation(len(episodes))
-        n_val = int(round(val_fraction * len(episodes)))
+        n_val = round(val_fraction * len(episodes))
         splits = {"val": [episodes[i] for i in order[:n_val]], "train": [episodes[i] for i in order[n_val:]]}
 
         def kind(name):

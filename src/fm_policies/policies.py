@@ -27,7 +27,8 @@ class RecedingPolicy:
         - batch_size: number of environments B.
         - n_action_exec: actions to execute from each chunk (default: the full chunk).
         - num_steps: integration steps for each chunk.
-        - guidance_scale: classifier-free guidance weight (1 = no guidance, one network pass).
+        - guidance_scale: classifier-free guidance weight on the label (1 = no guidance, one
+          network pass). It also acts on the observation if the model has `null_obs=True`.
         - y: class label for all environments, or a (B,) tensor. None = no label.
         - simulator: "ode" (Euler) or "sde" (Euler-Maruyama on `LangevinFlowSDE` with `sigma`).
         - path: the path of the training, `LinearPath()` by default.
