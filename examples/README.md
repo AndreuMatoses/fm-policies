@@ -81,7 +81,10 @@ Try: `time_mode="token"` in `HybridDiT`; `disc_loss_scale=0.5` in the trainer.
 
 ## 08 · Pick-and-place with a Franka Panda in MuJoCo (6 min, needs the `sim` extra)
 
-![](images/08_pickplace_mujoco/rtc.jpg)
+![](images/08_pickplace_mujoco/goal_moves.webp)
+
+The animation shows the trained policy in a test that is not in the script: the goal moves while
+the arm carries the block, and the plan (yellow dots) follows it.
 
 The steps of a real robot project: a scripted expert makes 300 demonstrations, they go into one
 HDF5 file, a policy trains on them, and the policy controls the arm in closed loop. The script

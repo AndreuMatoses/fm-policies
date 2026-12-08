@@ -2,6 +2,12 @@
 
 Flow matching policies for robot learning: a small, hackable research library.
 
+![Four demos of the library, as animations](examples/images/overview.webp)
+
+*Made with this library, from left to right: samples that flow from noise to data, digit images
+from noise, a chunk policy in closed loop (each plan starts as noise), and a pick-and-place policy
+that follows a goal that moves.*
+
 It has continuous flow matching (ODE and SDE sampling), masked discrete flow matching, hybrid
 (discrete + continuous) flow matching, and closed-loop chunk policies (receding horizon,
 real-time chunking, temporal ensemble). The code is short on purpose. Read it, copy from it and
