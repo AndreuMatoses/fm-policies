@@ -105,6 +105,12 @@ Flow time is always `t: b`.
 Data samplers return a dict: `"x1"` and the optional `"y"`, `"obs"` and `"mask"`. If the batch has
 a `"mask"`, the loss ignores the positions where it is 0.
 
+A sampler of a finite data set has `num_samples`, the number of different samples (for a
+`ChunkDataset`: one chunk for each step of each training episode). The trainer then shows and logs
+`train/epoch`: the samples drawn so far divided by `num_samples`. The batches are random draws
+with replacement, so an epoch is the mean number of times that each sample was drawn. Many epochs
+with a validation loss that goes up show that the data set is too small.
+
 `y` and `obs` are the two conditioning inputs. `y` is a discrete label: what to do (a skill, a
 digit, a motion style). `obs` is a continuous vector: the situation (robot state, object poses).
 
@@ -211,6 +217,9 @@ and the policy converts its output back with the current observation.
 ## Where to change things
 
 - A new loss: subclass `Trainer` and write `get_train_loss` (see `03_mnist_latent_flow.py`).
+- The optimizer: `trainer.train(..., optimizer="muon")` trains the weight matrices of the transformer
+  layers with Muon and all other parameters with AdamW (`trainers.muon_adamw`). The default is AdamW.
+  For another optimizer, override `Trainer.get_optimizer`.
 - A new time distribution or noise-data pairing: override `FlowTrainer.sample_t` or `path.sample_x0`.
   Minibatch optimal transport pairing is built in: `FlowTrainer(ot_coupling=True)`.
 - A new schedule: subclass `Schedule` and pass it to `GaussianPath`.

@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from tqdm import tqdm
 
 from fm_policies.models import drops_obs
+from fm_policies.networks.dit import DiTLayer
 from fm_policies.paths import GaussianPath, MaskedDiscretePath, ot_pair
 
 
@@ -36,6 +37,45 @@ def random_name() -> str:
     return f"{random.choice(adjectives)}-{random.choice(fruits)}-{str(uuid.uuid4())[:8]}"
 
 
+class OptimizerGroup:
+    """Several optimizers as one, with the part of the optimizer interface that `Trainer` uses."""
+
+    def __init__(self, *optimizers: torch.optim.Optimizer):
+        self.optimizers = optimizers
+
+    @property
+    def param_groups(self) -> list[dict]:
+        return [group for opt in self.optimizers for group in opt.param_groups]
+
+    def zero_grad(self, set_to_none: bool = True):
+        for opt in self.optimizers:
+            opt.zero_grad(set_to_none=set_to_none)
+
+    def step(self):
+        for opt in self.optimizers:
+            opt.step()
+
+
+def muon_adamw(model: nn.Module, lr: float, weight_decay: float = 1e-4) -> OptimizerGroup:
+    """Muon for the weight matrices of the transformer layers (`DiTLayer`), AdamW for all other parameters.
+
+    Muon (Jordan et al. 2024, https://kellerjordan.github.io/posts/muon/) makes each update of a weight
+    matrix orthogonal. It is for the hidden matrices of a network only, so the input and output layers,
+    the embeddings and the biases stay with AdamW. `adjust_lr_fn="match_rms_adamw"` (Liu et al. 2025,
+    https://arxiv.org/abs/2502.16982) gives the Muon update the size of an AdamW update, so the two
+    optimizers share one learning rate, one weight decay and one schedule.
+    """
+    assert hasattr(torch.optim, "Muon"), "this PyTorch version has no `torch.optim.Muon`"
+    hidden = [p for m in model.modules() if isinstance(m, DiTLayer) for p in m.parameters() if p.ndim == 2]
+    assert hidden, "Muon needs a model with transformer layers (`DiTLayer`)"
+    hidden_ids = {id(p) for p in hidden}
+    others = [p for p in model.parameters() if id(p) not in hidden_ids]
+    return OptimizerGroup(
+        torch.optim.Muon(hidden, lr=lr, weight_decay=weight_decay, adjust_lr_fn="match_rms_adamw"),
+        torch.optim.AdamW(others, lr=lr, weight_decay=weight_decay),
+    )
+
+
 def masked_mean(values: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
     """Mean of `values` over the positions where `mask` is not zero (all positions without a mask)."""
     if mask is None:
@@ -45,7 +85,7 @@ def masked_mean(values: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor
 
 
 class Trainer(ABC):
-    """Base training loop: AdamW, warmup + cosine schedule, EMA weights, checkpoints, wandb.
+    """Base training loop: AdamW or Muon, warmup + cosine schedule, EMA weights, checkpoints, wandb.
 
     A subclass implements `get_train_loss`. It can also implement `get_val_loss` and `on_checkpoint`.
     """
@@ -55,6 +95,7 @@ class Trainer(ABC):
         self.model = None
         self.ema_model = None
         self.save_raw = False
+        self.optimizer = "adamw"
         self.opt = None
         self.output_dir = None
 
@@ -74,7 +115,10 @@ class Trainer(ABC):
         """The weights for evaluation and sampling: the EMA copy if there is one."""
         return self.ema_model if self.ema_model is not None else self.model
 
-    def get_optimizer(self, lr: float) -> torch.optim.Optimizer:
+    def get_optimizer(self, lr: float) -> torch.optim.Optimizer | OptimizerGroup:
+        """The optimizer of `self.model` for `self.optimizer` ("adamw" or "muon")."""
+        if self.optimizer == "muon":
+            return muon_adamw(self.model, lr, weight_decay=1e-4)
         return torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=1e-4)
 
     def forward(self, model: nn.Module, *args, **kwargs):
@@ -98,6 +142,7 @@ class Trainer(ABC):
         num_steps: int,
         batch_size: int,
         lr: float = 1e-3,
+        optimizer: str = "adamw",
         warmup_steps: int = 500,
         cooldown_steps: int | None = None,
         use_ema: bool = True,
@@ -118,6 +163,7 @@ class Trainer(ABC):
         """Trains `model` and returns the loss of each step.
 
         Args:
+            - optimizer: "adamw", or "muon" for a model with transformer layers (see `muon_adamw`).
             - warmup_steps: linear warmup of the learning rate from 0.
             - cooldown_steps: cosine decay to 0 over the last steps. None = all steps after the warmup.
             - use_ema: keep an exponential moving average of the weights in `self.ema_model`.
@@ -133,12 +179,14 @@ class Trainer(ABC):
             cooldown_steps = num_steps - warmup_steps
         assert warmup_steps + cooldown_steps <= num_steps, "warmup + cooldown exceed num_steps"
 
-        self.model, self.save_raw = model, save_raw
+        assert optimizer in ("adamw", "muon")
+        self.model, self.save_raw, self.optimizer = model, save_raw, optimizer
         print(f"Training {type(model).__name__} with {count_parameters(model):,} parameters")
 
         run_config = {
             "trainer": type(self).__name__, "model": type(model).__name__, "num_parameters": count_parameters(model),
-            "num_steps": num_steps, "batch_size": batch_size, "lr": lr, "warmup_steps": warmup_steps,
+            "num_steps": num_steps, "batch_size": batch_size, "lr": lr, "optimizer": optimizer,
+            "warmup_steps": warmup_steps,
             "cooldown_steps": cooldown_steps, "use_ema": use_ema, "ema_decay": ema_decay, "grad_clip": grad_clip,
             "computer": platform.node(), **(config or {}),
         }  # fmt: skip
@@ -159,6 +207,11 @@ class Trainer(ABC):
 
         self.opt = self.get_optimizer(lr)
         self.ema_model = copy.deepcopy(model).eval().requires_grad_(False) if use_ema else None
+
+        # Epochs: the samples drawn so far, divided by the number of different samples of the data.
+        # The batches are random draws with replacement, so this is the mean number of times that
+        # each sample was drawn, not an exact pass over the data.
+        num_samples = getattr(getattr(self, "data", None), "num_samples", None)
 
         losses, val_text = [], ""
         model.train()
@@ -195,6 +248,10 @@ class Trainer(ABC):
             losses.append(float(loss.detach()))
 
             log = {"train/loss": losses[-1], "train/lr": cur_lr}
+            epoch_text = ""
+            if num_samples:
+                log["train/epoch"] = (step + 1) * batch_size / num_samples
+                epoch_text = f" epoch={log['train/epoch']:.1f}"
             log.update({f"train/{k}": float(v) for k, v in metrics.items()})
             if grad_norm is not None:
                 log["train/grad_norm"] = grad_norm
@@ -206,7 +263,7 @@ class Trainer(ABC):
                 if val is not None:
                     log.update({f"val/{k}": float(v) for k, v in val.items()})
                     val_text = f" val={log['val/loss']:.4f}" if "val/loss" in log else ""
-            pbar.set_description(f"loss={losses[-1]:.4f}{val_text} lr={cur_lr:.1e}")
+            pbar.set_description(f"loss={losses[-1]:.4f}{val_text} lr={cur_lr:.1e}{epoch_text}")
             if wandb is not None:
                 wandb.log(log, step=step)
 

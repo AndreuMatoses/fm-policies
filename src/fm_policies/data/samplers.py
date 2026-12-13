@@ -15,6 +15,12 @@ class DataSampler(nn.Module, ABC):
     @abstractmethod
     def sample(self, num_samples: int) -> dict: ...
 
+    @property
+    def num_samples(self) -> int | None:
+        """Number of different samples that `sample` can return, or None if the data is not a
+        finite set (for example a distribution). The trainer uses it to report the epochs."""
+        return None
+
     def _buffer(self, name: str, tensor: torch.Tensor):
         self.register_buffer(name, tensor, persistent=False)
 
@@ -45,6 +51,10 @@ class TrajectorySampler(DataSampler):
         self._buffer("lengths", lengths)  # N
         self._buffer("labels", torch.tensor(labels))  # N
 
+    @property
+    def num_samples(self) -> int:
+        return len(self.trajectories)
+
     def sample(self, num_samples: int) -> dict:
         idx = torch.randint(0, len(self.trajectories), (num_samples,), device=self.trajectories.device)
         batch = {"x1": self.trajectories[idx], "y": self.labels[idx]}
@@ -65,6 +75,10 @@ class SequenceSampler(DataSampler):
         self.num_classes = len(sequences)
         self._buffer("sequences", torch.stack([seq for class_seqs in sequences for seq in class_seqs]).long())
         self._buffer("labels", torch.tensor([label for label, class_seqs in enumerate(sequences) for _ in class_seqs]))
+
+    @property
+    def num_samples(self) -> int:
+        return len(self.sequences)
 
     def sample(self, num_samples: int) -> dict:
         idx = torch.randint(0, len(self.sequences), (num_samples,), device=self.sequences.device)

@@ -291,6 +291,11 @@ class ChunkDataset(DataSampler):
                     stats[f"{group}/{name}"] = (values.mean(dim=0), torch.where(std < 1e-4, torch.ones_like(std), std))
         self.transform.set_stats(stats)
 
+    @property
+    def num_samples(self) -> int:
+        """Number of different training chunks: one for each step of each training episode."""
+        return int(self.train_lengths.sum())
+
     @classmethod
     def from_h5(cls, path: str, T_chunk: int, **kwargs) -> "ChunkDataset":
         """Builds the dataset from a file that `save_episodes` wrote. The file meta goes to `meta`."""

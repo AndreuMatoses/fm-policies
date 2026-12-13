@@ -15,7 +15,7 @@ from fm_policies.simulators import (
     MaskedDiscreteSimulator,
     VectorFieldODE,
 )
-from fm_policies.trainers import FlowTrainer, MaskedDiscreteFlowTrainer
+from fm_policies.trainers import FlowTrainer, MaskedDiscreteFlowTrainer, muon_adamw
 
 
 @pytest.mark.parametrize("path", [LinearPath(), GaussianPath(CosineSchedule())])
@@ -105,6 +105,18 @@ def test_samplers():
     assert batch["x1"].shape == (5, 6) and batch["x1"].dtype == torch.long
 
 
+def test_num_samples_for_the_epochs():
+    trajs = [make_trajectories("sin", 4, 20), make_trajectories("square", 3, 20)]
+    assert TrajectorySampler(trajs).num_samples == 7
+    # one chunk for each step of each training episode; a held-out episode does not count
+    episodes = point_robot_episodes([make_trajectories("sin", 4, 20)])
+    lengths = [len(next(iter(episode["action"].values()))) for episode in episodes]
+    assert ChunkDataset(episodes, T_chunk=8).num_samples == sum(lengths)
+    held_out = ChunkDataset(episodes, T_chunk=8, val_fraction=0.25)
+    assert held_out.num_samples == sum(lengths) - lengths[0]  # equal lengths: one episode less
+    assert getattr(GMM(means=torch.zeros(1, 2), stds=torch.ones(1)), "num_samples", None) is None
+
+
 def test_flow_trainer(tmp_path):
     data = GMM(torch.tensor([[2.0, 0.0], [-2.0, 0.0]]), torch.tensor([0.2, 0.2]))
     model = MLPVectorField(2, hidden_dim=32, num_classes=2)
@@ -112,6 +124,28 @@ def test_flow_trainer(tmp_path):
     losses = trainer.train(model, num_steps=20, batch_size=64, warmup_steps=5, output_dir=str(tmp_path))
     assert len(losses) == 20 and all(torch.isfinite(torch.tensor(losses)))
     assert (tmp_path / trainer.output_dir.split("/")[-1] / "step_000019.pt").exists()
+
+
+def test_muon_for_the_transformer_layers(tmp_path):
+    data = ChunkDataset(point_robot_episodes([make_trajectories("sin", 4, 20)]), T_chunk=8, return_mask=True)
+    model = ChunkDiT(T_chunk=8, d_action=2, dim=32, depth=1, heads=2, num_classes=1, obs_dim=4)
+    muon, adamw = muon_adamw(model, lr=1e-3).optimizers
+    names = {id(p): name for name, p in model.named_parameters()}
+    muon_names = [names[id(p)] for group in muon.param_groups for p in group["params"]]
+    # the matrices of the transformer layers only; the input, the output and the biases go to AdamW
+    assert muon_names and all(name.startswith("dit.layers.") for name in muon_names)
+    adamw_names = [names[id(p)] for group in adamw.param_groups for p in group["params"]]
+    assert "in_proj.weight" in adamw_names and "dit.layers.0.ff.fc.bias" in adamw_names
+    assert len(muon_names) + len(adamw_names) == len(names)
+
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
+    trainer = FlowTrainer(data, p_uncond=0.1)
+    losses = trainer.train(model, num_steps=3, batch_size=8, optimizer="muon", output_dir=str(tmp_path))
+    assert all(torch.isfinite(torch.tensor(losses)))
+    assert not torch.equal(before["dit.layers.0.ff.fc.weight"], model.dit.layers[0].ff.fc.weight)  # Muon
+    assert not torch.equal(before["in_proj.weight"], model.in_proj.weight)  # AdamW
+    with pytest.raises(AssertionError):  # a model with no transformer layer
+        muon_adamw(MLPVectorField(2, hidden_dim=32), lr=1e-3)
 
 
 def test_chunk_and_discrete_trainers(tmp_path):
