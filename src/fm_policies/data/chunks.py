@@ -15,6 +15,8 @@ import torch.nn as nn
 from fm_policies.data.rotations import quat_conj, quat_mul, quat_rotate, quat_to_6d, sixd_to_quat
 from fm_policies.data.samplers import DataSampler, pad_trajectories
 
+ACTION_SCALE_FLOOR = 1e-6  # the smallest scale of an action number
+
 
 class ChunkTransform(nn.Module):
     """Maps named physical signals to the flat normalized vectors of the model, and back.
@@ -35,11 +37,15 @@ class ChunkTransform(nn.Module):
         - relative_frame: observation quaternion field. If given, relative positions are in the
           axes of that frame (for example the end effector), else in the axes of the base frame.
         - meta: free JSON-able dict that goes with the policy (control rate, label names, ...).
+        - clip_obs: limit of each normalized observation number, in standard deviations (None: no
+          limit). A signal that is almost always zero and has rare peaks (the speed of an object
+          at a contact) has a small std, so a peak can be 100 std: such an input moves the
+          network far from the states of the training.
     """
 
     def __init__(self, obs_fields: list, action_fields: list, stats: dict, T_chunk: int, n_obs_steps: int = 1,
                  rot_rep: str = "6d", relative: dict | None = None, relative_frame: str | None = None,
-                 meta: dict | None = None):  # fmt: skip
+                 meta: dict | None = None, clip_obs: float | None = None):  # fmt: skip
         super().__init__()
         assert rot_rep in ("6d", "quat")
         self.fields = {"obs": [tuple(f) for f in obs_fields], "action": [tuple(f) for f in action_fields]}
@@ -49,6 +55,7 @@ class ChunkTransform(nn.Module):
         self.relative = relative or {}
         self.relative_frame = relative_frame
         self.meta = meta or {}
+        self.clip_obs = clip_obs
         self.register_buffer("_anchor", torch.zeros(()), persistent=False)  # follows `.to(device)`
         self.set_stats(stats)
 
@@ -106,6 +113,8 @@ class ChunkTransform(nn.Module):
             elif kind == "normalize":
                 key = f"{group}/{name}"
                 x = (x - getattr(self, self._stat(key, "mean"))) / getattr(self, self._stat(key, "std"))
+                if group == "obs" and self.clip_obs is not None:
+                    x = x.clamp(-self.clip_obs, self.clip_obs)
             parts.append(x)
         return torch.cat(parts, dim=-1)
 
@@ -199,9 +208,10 @@ class ChunkTransform(nn.Module):
                 if kind == "normalize":
                     key = f"{group}/{name}"
                     stats[key] = [getattr(self, self._stat(key, s)).tolist() for s in ("mean", "std")]
+        clip = {} if self.clip_obs is None else {"clip_obs": self.clip_obs}
         return {"obs_fields": self.fields["obs"], "action_fields": self.fields["action"], "stats": stats,
                 "T_chunk": self.T_chunk, "n_obs_steps": self.n_obs_steps, "rot_rep": self.rot_rep,
-                "relative": self.relative, "relative_frame": self.relative_frame, "meta": self.meta}  # fmt: skip
+                "relative": self.relative, "relative_frame": self.relative_frame, "meta": self.meta, **clip}  # fmt: skip
 
     @classmethod
     def from_manifest(cls, manifest: dict) -> "ChunkTransform":
@@ -218,6 +228,11 @@ class ChunkDataset(DataSampler):
     Steps before the start repeat the first frame. Steps after the end repeat the last action, so
     the policy learns to hold the last command.
 
+    An episode can have "valid_until": (T,) integers. A chunk that starts at step t then counts
+    in the loss only before step valid_until[t] (the batch gets a "mask"). Use it for an episode
+    with an event that the observation at step t cannot show, for example a push at a later
+    step: the actions after the push react to it, and a chunk from before must not learn them.
+
     Args:
         - episodes: list of episode dicts (see the module docstring), or use `from_h5`.
         - obs_fields, action_fields: names of the signals to use (default: all, in episode order).
@@ -231,16 +246,25 @@ class ChunkDataset(DataSampler):
           are then in the axes of that frame.
         - val_fraction: part of the episodes held out for `sample_val`.
         - meta: free dict stored in the transform (control rate, label names, ...).
+        - clip_obs: see `ChunkTransform`.
+        - action_norm: "std" (mean 0, std 1); "range": the smallest and the largest value of the
+          data become -1 and 1, as in Diffusion Policy; or "capped": as "std", but the scale is
+          large enough that no value is more than 5 from 0. An action that is almost always zero
+          has a small std. With "std" its rare large values (70 std in one data set) are then far
+          outside of the noise that the flow starts from, and the model does not learn them well.
     """
 
     def __init__(self, episodes: list[dict], T_chunk: int, obs_fields: list[str] | None = None,
                  action_fields: list[str] | None = None, n_obs_steps: int = 1, rot_rep: str = "6d",
                  normalize: bool = True, raw_fields: tuple = (), relative_actions: dict | None = None,
                  relative_frame: str | None = None, val_fraction: float = 0.0, seed: int = 0,
-                 return_mask: bool = False, meta: dict | None = None):  # fmt: skip
+                 return_mask: bool = False, meta: dict | None = None, clip_obs: float | None = None,
+                 action_norm: str = "std"):  # fmt: skip
         super().__init__()
+        assert action_norm in ("std", "range", "capped")
         self.T_chunk, self.n_obs_steps, self.return_mask = T_chunk, n_obs_steps, return_mask
         self.num_classes = max(int(ep.get("label", 0)) for ep in episodes) + 1
+        self.has_limit = any(ep.get("valid_until") is not None for ep in episodes)
 
         order = np.random.default_rng(seed).permutation(len(episodes))
         n_val = round(val_fraction * len(episodes))
@@ -254,7 +278,7 @@ class ChunkDataset(DataSampler):
         names = {"obs": obs_fields or list(episodes[0]["obs"]), "action": action_fields or list(episodes[0]["action"])}
         fields = {g: [(n, int(np.shape(episodes[0][g][n])[-1]), kind(n)) for n in names[g]] for g in names}
         self.transform = ChunkTransform(fields["obs"], fields["action"], {}, T_chunk, n_obs_steps, rot_rep,
-                                        relative_actions, relative_frame, meta)  # fmt: skip
+                                        relative_actions, relative_frame, meta, clip_obs)  # fmt: skip
 
         # The buffers hold the physical values. A batch is converted when it is sampled, because a
         # relative action depends on the start of its chunk.
@@ -271,10 +295,21 @@ class ChunkDataset(DataSampler):
             self._buffer(f"{split}_actions", actions)  # N T_pad d_a_raw
             self._buffer(f"{split}_lengths", lengths)  # N
             self._buffer(f"{split}_labels", torch.tensor([int(ep.get("label", 0)) for ep in eps]))  # N
+            if self.has_limit:  # N T_pad: where a chunk from each step stops to count
+                limit = torch.full(actions.shape[:2], 2**30, dtype=torch.long)
+                for row, ep in enumerate(eps):
+                    if ep.get("valid_until") is not None:
+                        values = torch.as_tensor(np.asarray(ep["valid_until"]), dtype=torch.long)
+                        limit[row, : len(values)] = values
+                self._buffer(f"{split}_valid", limit)
 
         # Normalization statistics from the training episodes. The statistics of a relative action
-        # come from sampled chunks. A signal that is constant in the data is only centered: a
-        # division by its very small std would make sensor noise very large.
+        # come from sampled chunks. An observation that is constant in the data is only centered:
+        # a division by its very small std would make sensor noise very large. An action is the
+        # opposite case. The model output has a small error in normalized units, and the scale
+        # turns it into a physical command. With scale 1, an action that is always 0 in the data
+        # (a base that never turns) got commands of 0.08 for each step, and the robot drove
+        # away. So an action keeps its real std, with a floor that only prevents a division by 0.
         relative_chunks = {}
         if relative_actions:
             chunks = self._indices("train", 4096, torch.Generator().manual_seed(seed))
@@ -287,8 +322,17 @@ class ChunkDataset(DataSampler):
                     if values is None:
                         values = torch.cat([torch.as_tensor(ep[group][name]) for ep in splits["train"]])
                     values = values.reshape(-1, values.shape[-1]).float()
-                    std = values.std(dim=0)
-                    stats[f"{group}/{name}"] = (values.mean(dim=0), torch.where(std < 1e-4, torch.ones_like(std), std))
+                    center, scale = values.mean(dim=0), values.std(dim=0)
+                    if group == "action" and action_norm == "range":
+                        low, high = values.amin(dim=0), values.amax(dim=0)
+                        center, scale = (low + high) / 2, (high - low) / 2
+                    if group == "action" and action_norm == "capped":
+                        scale = torch.maximum(scale, (values - center).abs().amax(dim=0) / 5)
+                    if group == "obs":  # an input that is constant in the data is only centered
+                        scale = torch.where(scale < 1e-4, torch.ones_like(scale), scale)
+                    else:  # an output keeps its real scale, see the comment above
+                        scale = scale.clamp(min=ACTION_SCALE_FLOOR)
+                    stats[f"{group}/{name}"] = (center, scale)
         self.transform.set_stats(stats)
 
     @property
@@ -335,9 +379,14 @@ class ChunkDataset(DataSampler):
             "obs": self.transform.encode("obs", obs).flatten(1),  # b (n d_o)
             "y": getattr(self, f"{split}_labels")[idx],
         }
-        if self.return_mask:
-            steps = start[:, None] + torch.arange(self.T_chunk, device=idx.device)
-            batch["mask"] = (steps < lengths[:, None]).unsqueeze(-1)  # b T_chunk 1
+        if self.return_mask or self.has_limit:
+            steps = start[:, None] + torch.arange(self.T_chunk, device=idx.device)  # b T_chunk
+            mask = torch.ones_like(steps, dtype=torch.bool)
+            if self.return_mask:
+                mask &= steps < lengths[:, None]
+            if self.has_limit:
+                mask &= steps < getattr(self, f"{split}_valid")[idx, start][:, None]
+            batch["mask"] = mask.unsqueeze(-1)  # b T_chunk 1
         return batch
 
     def sample(self, num_samples: int) -> dict:

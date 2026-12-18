@@ -1,7 +1,8 @@
+import numpy as np
 import pytest
 import torch
 
-from fm_policies.data.chunks import ChunkDataset
+from fm_policies.data.chunks import ChunkDataset, ChunkTransform
 from fm_policies.data.samplers import SequenceSampler, TrajectorySampler
 from fm_policies.data.toy import GMM, make_trajectories, point_robot_episodes
 from fm_policies.models import ChunkDiT, DiscreteDiT, DiTVectorField, MLPVectorField
@@ -308,3 +309,119 @@ def test_null_observation_token(obs_mode):
     trainer = FlowTrainer(None, p_uncond=1.0)
     trainer.model = net
     assert trainer.drop_conditioning({"x1": xt, "obs": obs})["obs_drop"].all()
+
+
+def test_run_clock_counts_the_steps_and_the_checkpoints_apart():
+    from fm_policies.trainers import RunClock
+
+    now = [0.0]
+    clock = RunClock(num_steps=100, ckpt_every=40, window=10, now=lambda: now[0])
+    # checkpoints at the steps 40, 80 and 99
+    assert [clock.checkpoints_left(s) for s in (0, 40, 41, 80, 81, 99, 100)] == [3, 3, 2, 2, 1, 1, 0]
+    assert RunClock(10).checkpoints_left(0) == 1 and RunClock(10, 20).checkpoints_left(3) == 1
+    assert RunClock(41, 40).checkpoints_left(0) == 1  # step 40 is the last step: one checkpoint
+
+    assert "remaining_min" not in clock.after_step(0)  # one step gives no rate
+    for step in range(1, 41):
+        now[0] += 2.0  # 2 s for each step
+        out = clock.after_step(step)
+    # 59 steps left; the duration of a checkpoint is not known yet
+    assert abs(out["remaining_min"] * 60 - 59 * 2.0) < 1e-6 and clock.checkpoints_unknown == 3
+    assert clock.finish_text().endswith(" + 3 checkpoints")
+
+    clock.checkpoint_start()
+    now[0] += 300.0  # a slow checkpoint
+    clock.checkpoint_end()
+    assert abs(clock.remaining - (59 * 2.0 + 2 * 300.0)) < 1e-6 and clock.checkpoints_unknown == 0
+    assert "checkpoint" not in clock.finish_text()
+
+    now[0] += 2.0
+    out = clock.after_step(41)  # the checkpoint is not in the rate of the steps
+    assert abs(out["remaining_min"] * 60 - (58 * 2.0 + 2 * 300.0)) < 1e-6
+    assert abs(out["elapsed_min"] * 60 - (41 * 2.0 + 300.0)) < 1e-6
+
+    for step in range(42, 100):
+        now[0] += 4.0  # the steps are slower now: the rate follows in `window` steps
+        out = clock.after_step(step)
+        if step == 80:
+            clock.checkpoint_start()
+            now[0] += 100.0
+            clock.checkpoint_end()
+            assert abs(clock.remaining - (19 * 4.0 + 100.0)) < 1e-6
+    assert abs(out["remaining_min"] * 60 - 100.0) < 1e-6  # the last checkpoint only
+    clock.checkpoint_start()
+    now[0] += 90.0
+    clock.checkpoint_end()
+    assert clock.remaining == 0.0
+
+
+def test_chunk_dataset_cuts_a_chunk_at_valid_until():
+    from fm_policies.data.chunks import ChunkDataset
+
+    def episode(limit):
+        ep = {"obs": {"q": np.zeros((12, 2), np.float32)}, "action": {"a": np.ones((12, 2), np.float32)}}
+        if limit is not None:
+            ep["valid_until"] = limit
+        return ep
+
+    limit = np.full(12, 2**30)
+    limit[:5] = 5  # an event at step 5: a chunk from step 0 to 4 counts before step 5 only
+    data = ChunkDataset([episode(limit), episode(None)], T_chunk=4, normalize=False)
+    assert data.has_limit
+    torch.manual_seed(0)
+    batch = data.sample(4000)
+    mask = batch["mask"][..., 0]  # b T_chunk
+    assert mask.shape == (4000, 4) and mask[:, 0].all()  # the first step of a chunk always counts
+    assert 0 < (~mask).float().mean() < 0.2  # only the chunks that cross the event are cut
+    counts = set(mask.sum(dim=1).tolist())
+    assert counts == {1, 2, 3, 4}  # a chunk from step 4, 3, 2, and from another step
+    assert "mask" not in ChunkDataset([episode(None)], T_chunk=4, normalize=False).sample(8)
+
+
+def test_clip_obs_action_range_and_fourier():
+    """A rare peak stays in the limit, an action fills -1 to 1, and both survive the manifest."""
+    rng = np.random.default_rng(0)
+    episodes = []
+    for _ in range(4):
+        speed = np.zeros((30, 1))
+        speed[rng.integers(30)] = 5.0  # one peak in 30 steps
+        obs = {"x_pos": rng.normal(size=(30, 2)), "x_vel": speed}
+        episodes.append({"obs": obs, "action": {"move": rng.uniform(-3, 1, size=(30, 2))}})
+    data = ChunkDataset(episodes, 8, clip_obs=3.0, action_norm="range")
+    batch = data.sample(256)
+    assert batch["obs"].abs().max() <= 3.0
+    assert batch["x1"].abs().max() <= 1.0 + 1e-5
+    again = ChunkTransform.from_manifest(data.transform.to_manifest())
+    raw = {"x_pos": torch.zeros(1, 2), "x_vel": torch.full((1, 1), 5.0)}
+    assert torch.allclose(again.normalize_obs(raw), data.transform.normalize_obs(raw))
+    assert "clip_obs" not in ChunkDataset(episodes, 8).transform.to_manifest()
+    net = ChunkDiT(**again.model_kwargs(), dim=32, depth=1, heads=2, obs_freqs=4)
+    assert net(batch["x1"], torch.rand(256), None, batch["obs"]).shape == batch["x1"].shape
+
+
+def test_capped_action_scale():
+    """A rare large action stays in 5 units; an action with no peaks keeps its std."""
+    rng = np.random.default_rng(0)
+    rare = np.zeros((2000, 1))
+    rare[7] = 0.1
+    move = np.concatenate([rare, rng.uniform(-1, 1, size=(2000, 1))], axis=1)
+    episode = {"obs": {"x": rng.normal(size=(2000, 1))}, "action": {"move": move}}
+    scale = {}
+    for norm in ("std", "capped"):
+        data = ChunkDataset([episode], 8, action_norm=norm)
+        scale[norm] = data.transform.encode("action", {"move": move}).abs().amax(dim=0)
+    assert scale["std"][0] > 20 and scale["capped"][0] <= 5.01
+    assert torch.allclose(scale["std"][1], scale["capped"][1])
+
+
+def test_constant_action_stays_constant():
+    """An action that is almost constant in the data keeps its small scale: an output error of
+    the model does not become a command. A constant observation is only centered."""
+    rng = np.random.default_rng(0)
+    still = np.concatenate([1e-5 * rng.normal(size=(500, 1)), np.zeros((500, 1))], axis=1)
+    episode = {"obs": {"x": np.ones((500, 1))}, "action": {"move": still}}
+    for norm in ("std", "capped", "range"):
+        transform = ChunkDataset([episode], 8, action_norm=norm).transform
+        command = transform.decode("action", 0.1 * torch.ones(1, 2))["move"]  # an output error
+        assert command.abs().max() < 1e-4, norm
+    assert transform.obs_x_std.item() == 1.0

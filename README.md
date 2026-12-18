@@ -85,6 +85,12 @@ policy.reset()
 action = policy.step({"state": state, "goal": goal})  # {name: B d} in, {name: B d} out
 ```
 
+`RecedingPolicy` executes `n_action_exec` actions of a chunk and then makes a new chunk from the
+new observation. `RTCPolicy` makes the new chunk agree with the part of the old one that is not
+yet executed: use it when the inference has a real delay. With no delay it can lower the success,
+because each executed action then depends on an older observation (in one test with a model of
+several strategies: 61 % against 96 %).
+
 ## Conventions
 
 | Symbol | Meaning |
@@ -110,6 +116,12 @@ A sampler of a finite data set has `num_samples`, the number of different sample
 `train/epoch`: the samples drawn so far divided by `num_samples`. The batches are random draws
 with replacement, so an epoch is the mean number of times that each sample was drawn. Many epochs
 with a validation loss that goes up show that the data set is too small.
+
+The trainer also logs `time/elapsed_min` and `time/remaining_min`, and writes the local time of
+the end of the training to the wandb summary as `time/finish` (a column of the run table). The
+estimate counts the steps and the checkpoints apart (`RunClock`), so it stays correct with a slow
+`on_checkpoint`, for example an evaluation in a simulator. The duration of a checkpoint is not
+known before the first one ends: until then `time/finish` reads "14:05 + 3 checkpoints".
 
 `y` and `obs` are the two conditioning inputs. `y` is a discrete label: what to do (a skill, a
 digit, a motion style). `obs` is a continuous vector: the situation (robot state, object poses).
@@ -187,6 +199,23 @@ observation history. `save_episodes` / `ChunkDataset.from_h5` store the episodes
 Its `transform` goes with the policy (`save_policy_config`), so deployment needs no dataset.
 Example 08 shows all these steps with a simulated arm.
 
+The normalization divides each number by its standard deviation in the training episodes. Two
+cases need care:
+
+- An observation that is constant in the data is only centered, because a division by a very
+  small standard deviation makes sensor noise very large. `clip_obs=5` also limits each normalized
+  observation number to 5 standard deviations. Use it for a signal that is almost always zero and
+  has rare peaks, for example the speed of an object at a contact.
+- An action keeps its real standard deviation, also when it is very small. The output of the model
+  has a small error in normalized units, and the scale turns it into a command. With a scale of 1
+  for an action that is always 0 in the data, that error becomes a real motion.
+  `action_norm="range"` (the smallest and largest value become -1 and 1) and `action_norm="capped"`
+  (the standard deviation, but no value more than 5 from 0) are other scales for the actions.
+
+An episode can have `"valid_until"`: for each step, the step where a chunk that starts there stops
+to count in the loss. Use it when the episode has an event that the observation at the start of
+the chunk cannot show.
+
 ### Absolute or relative actions
 
 By default the model learns the actions as the episodes give them, for example absolute TCP
@@ -224,7 +253,10 @@ and the policy converts its output back with the current observation.
   Minibatch optimal transport pairing is built in: `FlowTrainer(ot_coupling=True)`.
 - A new schedule: subclass `Schedule` and pass it to `GaussianPath`.
 - A new sampler: subclass `ODE` or `Simulator`.
-- Control of the policy noise: `policy.set_next_x0`, `policy.last_x0`, or override `_take_x0`.
+- Control of the policy noise: `policy.set_next_x0`, `policy.last_x0`, or override `_take_x0`. `noise_scale`
+  below 1 gives chunks nearer to the most probable one.
+- Fourier features of the observation: `ChunkDiT(obs_freqs=8)`. In the tests so far they made the
+  result worse.
 - A constraint on discrete samples: the `logits_filter` argument of `MaskedDiscreteSimulator`.
 
 ## Development
