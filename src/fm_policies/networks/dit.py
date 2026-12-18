@@ -83,37 +83,20 @@ class ObsTokenizer(nn.Module):
 
     `slices` = [(name, start, stop), ...] are the fields of ONE observation frame. The observation
     holds `n_obs_steps` such frames, oldest first.
-
-    `freqs` > 0 adds Fourier features to each number x of a field before the linear layer:
-    sin(2^k x) and cos(2^k x) for k = 0 .. freqs - 1 (Tancik et al. 2020,
-    https://arxiv.org/abs/2006.10739). The observation is normalized, so x is about 1 in size. A
-    linear layer on x alone makes a network slow to learn a function that changes much for a small
-    change of x (for example: stop 1 cm before an object, where 1 cm is 0.01 of the range). With
-    8 frequencies the fastest feature turns one radian for a change of 0.008.
     """
 
-    def __init__(self, slices: list, n_obs_steps: int, dim: int, freqs: int = 0):
+    def __init__(self, slices: list, n_obs_steps: int, dim: int):
         super().__init__()
         self.slices = [(str(name), int(start), int(stop)) for name, start, stop in slices]
         self.n_obs_steps = n_obs_steps
-        self.freqs = freqs
-        width = 1 + 2 * freqs  # features for each number of a field
-        self.embed = nn.ModuleDict({name: nn.Linear((stop - start) * width, dim) for name, start, stop in self.slices})
+        self.embed = nn.ModuleDict({name: nn.Linear(stop - start, dim) for name, start, stop in self.slices})
         self.token_embed = nn.Parameter(0.02 * torch.randn(n_obs_steps * len(self.slices), dim))
-        self.register_buffer("bands", 2.0 ** torch.arange(freqs), persistent=False)  # freqs
-
-    def features(self, x: torch.Tensor) -> torch.Tensor:
-        """x: b d -> b (d * (1 + 2 * freqs)): x, then its sines, then its cosines."""
-        if not self.freqs:
-            return x
-        angles = (x.unsqueeze(-1) * self.bands).flatten(1)  # b (d * freqs)
-        return torch.cat([x, torch.sin(angles), torch.cos(angles)], dim=-1)
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         """obs: b (n_obs_steps * d_o) -> b k d, with k = n_obs_steps * n_fields"""
         frames = obs.view(obs.shape[0], self.n_obs_steps, -1)  # b s d_o
         tokens = [
-            self.embed[name](self.features(frames[:, s, start:stop]))
+            self.embed[name](frames[:, s, start:stop])
             for s in range(self.n_obs_steps)
             for name, start, stop in self.slices
         ]

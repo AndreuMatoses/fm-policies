@@ -378,7 +378,7 @@ def test_chunk_dataset_cuts_a_chunk_at_valid_until():
     assert "mask" not in ChunkDataset([episode(None)], T_chunk=4, normalize=False).sample(8)
 
 
-def test_clip_obs_action_range_and_fourier():
+def test_clip_obs_and_action_range():
     """A rare peak stays in the limit, an action fills -1 to 1, and both survive the manifest."""
     rng = np.random.default_rng(0)
     episodes = []
@@ -395,8 +395,6 @@ def test_clip_obs_action_range_and_fourier():
     raw = {"x_pos": torch.zeros(1, 2), "x_vel": torch.full((1, 1), 5.0)}
     assert torch.allclose(again.normalize_obs(raw), data.transform.normalize_obs(raw))
     assert "clip_obs" not in ChunkDataset(episodes, 8).transform.to_manifest()
-    net = ChunkDiT(**again.model_kwargs(), dim=32, depth=1, heads=2, obs_freqs=4)
-    assert net(batch["x1"], torch.rand(256), None, batch["obs"]).shape == batch["x1"].shape
 
 
 def test_capped_action_scale():

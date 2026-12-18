@@ -255,8 +255,6 @@ and the policy converts its output back with the current observation.
 - A new sampler: subclass `ODE` or `Simulator`.
 - Control of the policy noise: `policy.set_next_x0`, `policy.last_x0`, or override `_take_x0`. `noise_scale`
   below 1 gives chunks nearer to the most probable one.
-- Fourier features of the observation: `ChunkDiT(obs_freqs=8)`. In the tests so far they made the
-  result worse.
 - A constraint on discrete samples: the `logits_filter` argument of `MaskedDiscreteSimulator`.
 
 ## Development
