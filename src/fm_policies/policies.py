@@ -33,6 +33,11 @@ class RecedingPolicy:
         - simulator: "ode" (Euler) or "sde" (Euler-Maruyama on `LangevinFlowSDE` with `sigma`).
         - path: the path of the training, `LinearPath()` by default.
         - profile: record the wall time of each replan in `replan_times` (synchronizes CUDA).
+        - noise_scale: standard deviation of the start noise of a chunk (1 = as in the training).
+          A value below 1 gives chunks nearer to the most probable one of a mode ("temperature");
+          0 gives one fixed chunk for an observation. It is not a sample of the learned
+          distribution any more: with several modes for one observation, 0 can give a chunk
+          between two modes.
 
     Noise control: `set_next_x0` sets the noise of the next chunk, and `last_x0` is the noise of
     the current chunk. Override `_take_x0` to change how the noise is chosen.
@@ -40,9 +45,11 @@ class RecedingPolicy:
 
     def __init__(self, net, transform, *, batch_size: int = 1, n_action_exec: int | None = None,
                  num_steps: int = 10, guidance_scale: float = 1.0, y=None, simulator: str = "ode",
-                 sigma: float = 1.0, path: GaussianPath | None = None, profile: bool = False):  # fmt: skip
+                 sigma: float = 1.0, path: GaussianPath | None = None, profile: bool = False,
+                 noise_scale: float = 1.0):  # fmt: skip
         assert simulator in ("ode", "sde")
         self.net = net
+        self.noise_scale = noise_scale
         self.device = next(net.parameters()).device
         self.transform = copy.deepcopy(transform).to(self.device)  # the copy leaves the dataset where it is
         self.batch_size = batch_size
@@ -95,7 +102,7 @@ class RecedingPolicy:
     def new_noise(self, generator: torch.Generator | None = None) -> torch.Tensor:
         """Noise sample x0: B T_chunk d_a."""
         shape = (self.batch_size, self.transform.T_chunk, self.transform.d_action)
-        return torch.randn(shape, device=self.device, generator=generator)
+        return self.noise_scale * torch.randn(shape, device=self.device, generator=generator)
 
     def set_next_x0(self, x0: torch.Tensor):
         """Sets the noise of the next chunk (used one time)."""

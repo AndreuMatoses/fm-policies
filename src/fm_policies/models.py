@@ -43,13 +43,16 @@ class Conditioner(nn.Module):
         - null_obs: learn a "no observation" token, which replaces the observation of the samples
           in `obs_drop`. Guidance can then also drop the observation (see the module docstring).
         - n_times: number of flow times (`HybridDiT` has two).
+        - obs_freqs: with "xattn", the number of Fourier frequencies for each number of the
+          observation (`ObsTokenizer`; 0 = the plain values only).
     """
 
     def __init__(self, dim: int, num_classes: int | None = None, obs_dim: int | None = None, obs_mode: str = "xattn",
                  obs_slices: list | None = None, n_obs_steps: int = 1, time_mode: str = "adaln",
-                 null_obs: bool = False, n_times: int = 1):  # fmt: skip
+                 null_obs: bool = False, n_times: int = 1, obs_freqs: int = 0):  # fmt: skip
         super().__init__()
         assert obs_mode in ("xattn", "adaln") and time_mode in ("adaln", "token")
+        assert obs_freqs == 0 or obs_mode == "xattn", "Fourier features are for the observation tokens"
         self.dim, self.null_label, self.obs_dim, self.time_mode = dim, num_classes, obs_dim, time_mode
         self.time_embedder = FourierEncoder(dim)
         self.y_embedder = nn.Embedding(num_classes + 1, dim) if num_classes is not None else None
@@ -60,7 +63,7 @@ class Conditioner(nn.Module):
             self.obs_embedder = MLP([obs_dim, dim, dim])
         elif obs_dim is not None:
             slices = obs_slices or [("obs", 0, obs_dim // n_obs_steps)]
-            self.obs_tokenizer = ObsTokenizer(slices, n_obs_steps, dim)
+            self.obs_tokenizer = ObsTokenizer(slices, n_obs_steps, dim, obs_freqs)
         self.null_obs = nn.Parameter(0.02 * torch.randn(dim)) if null_obs else None
         self.has_tokens = self.obs_tokenizer is not None or time_mode == "token"
 
