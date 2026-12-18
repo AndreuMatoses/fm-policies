@@ -14,8 +14,11 @@ import math
 import os
 import platform
 import random
+import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import deque
+from datetime import datetime, timedelta
 
 import torch
 import torch.nn as nn
@@ -74,6 +77,88 @@ def muon_adamw(model: nn.Module, lr: float, weight_decay: float = 1e-4) -> Optim
         torch.optim.Muon(hidden, lr=lr, weight_decay=weight_decay, adjust_lr_fn="match_rms_adamw"),
         torch.optim.AdamW(others, lr=lr, weight_decay=weight_decay),
     )
+
+
+class RunClock:
+    """Estimates the time that a training still needs.
+
+    The time of a training has two parts: the steps (with the validation), and the checkpoints
+    (the save and `on_checkpoint`, for example an evaluation in a simulator). A rate of steps
+    alone gives a wrong estimate if `on_checkpoint` is slow, so the clock measures the two parts
+    apart:
+        remaining = steps left * seconds for each step  +  checkpoints left * seconds of a checkpoint
+    The seconds for each step are the mean of the last `window` steps. The seconds of a
+    checkpoint are those of the last checkpoint. Before the first checkpoint ends this number is
+    not known: the estimate then has the steps only, and `checkpoints_unknown` says how many
+    checkpoints it does not count.
+
+    Args:
+        - num_steps, ckpt_every: as in `Trainer.train` (a checkpoint at each multiple of
+          `ckpt_every` after step 0, and at the last step).
+        - window: number of steps for the step rate.
+        - now: the time source, in seconds (for tests).
+    """
+
+    def __init__(self, num_steps: int, ckpt_every: int | None = None, window: int = 500, now=time.monotonic):
+        self.num_steps, self.ckpt_every, self.now = num_steps, ckpt_every, now
+        self.start = now()
+        self.ckpt_total = 0.0  # seconds in all checkpoints so far
+        self.ckpt_last = None  # seconds of the last checkpoint
+        self._ckpt_start = None
+        self._stamps = deque(maxlen=window + 1)  # (step, seconds of training without the checkpoints)
+        self._step = None  # the last step, and the seconds that the steps after it need
+        self._steps_seconds = None
+        self.remaining = None  # seconds; None before the second step
+        self.checkpoints_unknown = 0
+
+    def checkpoints_left(self, step: int) -> int:
+        """Number of checkpoints at the steps `step` ... `num_steps - 1`."""
+        if step > self.num_steps - 1:
+            return 0
+        every = self.ckpt_every
+        first, last = max(step, 1), self.num_steps - 2  # the multiples of `every` in this range
+        periodic = max(0, last // every - (first - 1) // every) if every and last >= first else 0
+        return periodic + 1  # and the last step
+
+    def after_step(self, step: int) -> dict:
+        """Call after the update of `step` and before its checkpoint. Returns the minutes since
+        the start (`elapsed_min`) and, from the second call, the estimate `remaining_min`."""
+        now = self.now()
+        self._stamps.append((step, now - self.start - self.ckpt_total))
+        out = {"elapsed_min": (now - self.start) / 60}
+        (step0, t0), (step1, t1) = self._stamps[0], self._stamps[-1]
+        if step1 > step0:
+            self._step = step
+            self._steps_seconds = (self.num_steps - 1 - step) * (t1 - t0) / (step1 - step0)
+            self._estimate(self.checkpoints_left(step))
+            out["remaining_min"] = self.remaining / 60
+        return out
+
+    def _estimate(self, checkpoints: int):
+        """Sets `remaining` for the steps after the last step and this number of checkpoints."""
+        known = self.ckpt_last is not None
+        self.remaining = self._steps_seconds + (checkpoints * self.ckpt_last if known else 0.0)
+        self.checkpoints_unknown = 0 if known else checkpoints
+
+    def checkpoint_start(self):
+        self._ckpt_start = self.now()
+
+    def checkpoint_end(self):
+        self.ckpt_last = self.now() - self._ckpt_start
+        self.ckpt_total += self.ckpt_last
+        if self._step is not None:  # the checkpoint of the last step is done
+            self._estimate(self.checkpoints_left(self._step + 1))
+
+    def finish_text(self) -> str | None:
+        """The local time of the end of the training, "2026-01-31 14:05", or None if there is no
+        estimate. If the duration of a checkpoint is not known yet, the text says how many
+        checkpoints the time does not count: "2026-01-31 14:05 + 3 checkpoints"."""
+        if self.remaining is None:
+            return None
+        text = (datetime.now() + timedelta(seconds=self.remaining)).strftime("%Y-%m-%d %H:%M")
+        if self.checkpoints_unknown:
+            text += f" + {self.checkpoints_unknown} checkpoint{'s' if self.checkpoints_unknown > 1 else ''}"
+        return text
 
 
 def masked_mean(values: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
@@ -214,6 +299,7 @@ class Trainer(ABC):
         num_samples = getattr(getattr(self, "data", None), "num_samples", None)
 
         losses, val_text = [], ""
+        clock = RunClock(num_steps, ckpt_every)
         model.train()
         pbar = tqdm(range(num_steps))
         for step in pbar:
@@ -263,16 +349,31 @@ class Trainer(ABC):
                 if val is not None:
                     log.update({f"val/{k}": float(v) for k, v in val.items()})
                     val_text = f" val={log['val/loss']:.4f}" if "val/loss" in log else ""
-            pbar.set_description(f"loss={losses[-1]:.4f}{val_text} lr={cur_lr:.1e}{epoch_text}")
+            # The time so far and the estimate of the time left (see `RunClock`), as `time/...`.
+            log.update({f"time/{k}": v for k, v in clock.after_step(step).items()})
+            finish = clock.finish_text()
+            end_text = f" end={finish[11:]}" if finish else ""
+            pbar.set_description(f"loss={losses[-1]:.4f}{val_text} lr={cur_lr:.1e}{epoch_text}{end_text}")
             if wandb is not None:
                 wandb.log(log, step=step)
+                if finish and step % 50 == 0:  # a text column of the run table
+                    wandb.run.summary["time/finish"] = finish
 
             last_step = step == num_steps - 1
             if last_step or (ckpt_every and step > 0 and step % ckpt_every == 0):
                 model.eval()
+                clock.checkpoint_start()
                 self.save_checkpoint(step)
                 self.on_checkpoint(step)
+                clock.checkpoint_end()
                 model.train()
+                if wandb is not None and not last_step and clock.finish_text():
+                    wandb.run.summary["time/finish"] = clock.finish_text()
+
+        if wandb is not None:  # the real end, in place of the estimate
+            wandb.run.summary["time/finish"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            wandb.run.summary["time/remaining_min"] = 0.0
+            wandb.run.summary["time/elapsed_min"] = (clock.now() - clock.start) / 60
 
         model.eval()
         return losses
