@@ -13,6 +13,10 @@ Classifier-free guidance (CFG) needs a model that also works without a condition
 library drops only the label for this. The observation is always given.
     - A model built with `num_classes=K` accepts labels 0..K-1 and keeps one more embedding for the
       null label `model.null_label = K`. `y=None` means the null label.
+    - A model built with `num_classes=(K_1, ..., K_Q)` gets Q labels for each sample, `y`: b Q
+      (long), one for each attribute (a question with K_q answers). Each attribute alone can have
+      its null label K_q ("not given"), and `model.null_label = (K_1, ..., K_Q)`. Each attribute is
+      one cross-attention token: the sum of a learned vector of the attribute and one of its label.
     - A model built with `null_obs=True` also learns a "no observation" token. The trainer and
       the guidance then drop the observation too, with the mask `obs_drop` (b, bool).
 """
@@ -29,7 +33,9 @@ class Conditioner(nn.Module):
     of the DiT layers: one vector for AdaLN and optional tokens for cross-attention.
 
     Args:
-        - num_classes: number of class labels K (None = no label).
+        - num_classes: number of class labels K (None = no label), or a sequence (K_1, ..., K_Q)
+          for Q attributes with a label each (see the module docstring). The attributes are
+          always cross-attention tokens.
         - obs_dim: dimension of the flat observation, `n_obs_steps` frames (None = no observation).
         - obs_mode: "xattn" makes one token per field per history step (`ObsTokenizer`), which
           keeps the structure of a large observation. "adaln" squeezes the observation into the
@@ -50,9 +56,20 @@ class Conditioner(nn.Module):
                  null_obs: bool = False, n_times: int = 1):  # fmt: skip
         super().__init__()
         assert obs_mode in ("xattn", "adaln") and time_mode in ("adaln", "token")
-        self.dim, self.null_label, self.obs_dim, self.time_mode = dim, num_classes, obs_dim, time_mode
+        self.dim, self.obs_dim, self.time_mode = dim, obs_dim, time_mode
         self.time_embedder = FourierEncoder(dim)
-        self.y_embedder = nn.Embedding(num_classes + 1, dim) if num_classes is not None else None
+        self.attributes = num_classes is not None and not isinstance(num_classes, int)
+        if self.attributes:
+            # one table for all attributes: K_q + 1 rows for attribute q (the last one: "not given")
+            self.null_label = tuple(int(k) for k in num_classes)
+            rows = [k + 1 for k in self.null_label]
+            offsets = [sum(rows[:q]) for q in range(len(rows))]
+            self.register_buffer("y_offset", torch.tensor(offsets), persistent=False)
+            self.y_embedder = nn.Embedding(sum(rows), dim)
+            self.y_type = nn.Parameter(0.02 * torch.randn(len(rows), dim))
+        else:
+            self.null_label = num_classes
+            self.y_embedder = nn.Embedding(num_classes + 1, dim) if num_classes is not None else None
         self.time_type = nn.Parameter(0.02 * torch.randn(n_times, dim)) if time_mode == "token" else None
 
         self.obs_embedder = self.obs_tokenizer = None
@@ -62,11 +79,13 @@ class Conditioner(nn.Module):
             slices = obs_slices or [("obs", 0, obs_dim // n_obs_steps)]
             self.obs_tokenizer = ObsTokenizer(slices, n_obs_steps, dim)
         self.null_obs = nn.Parameter(0.02 * torch.randn(dim)) if null_obs else None
-        self.has_tokens = self.obs_tokenizer is not None or time_mode == "token"
+        self.has_tokens = self.obs_tokenizer is not None or time_mode == "token" or self.attributes
 
     def _null(self, t: torch.Tensor, y, obs, obs_drop):
         """Replaces a missing label by the null label, and a missing observation by "all dropped"."""
-        if y is None and self.y_embedder is not None:
+        if y is None and self.attributes:
+            y = torch.tensor(self.null_label, device=t.device).expand(t.shape[0], -1)
+        elif y is None and self.y_embedder is not None:
             y = torch.full_like(t, self.null_label, dtype=torch.long)
         if obs is None and self.obs_dim is not None:
             obs = torch.zeros(t.shape[0], self.obs_dim, device=t.device)
@@ -86,7 +105,7 @@ class Conditioner(nn.Module):
         c = torch.zeros(t.shape[0], self.dim, device=t.device)
         if self.time_mode == "adaln":
             c = c + self.time_embedder(t)
-            if self.y_embedder is not None:
+            if self.y_embedder is not None and not self.attributes:
                 c = c + self.y_embedder(y)
         if self.obs_embedder is not None:
             c = c + self._drop(self.obs_embedder(obs), obs_drop)
@@ -101,8 +120,10 @@ class Conditioner(nn.Module):
             tokens.append(self._drop(self.obs_tokenizer(obs), obs_drop))  # b k d
         if self.time_mode == "token":
             tokens.append(torch.stack([self.time_embedder(t) for t in times], dim=1) + self.time_type)  # b n_times d
-            if self.y_embedder is not None:
+            if self.y_embedder is not None and not self.attributes:
                 tokens.append(self.y_embedder(y)[:, None])  # b 1 d
+        if self.attributes:
+            tokens.append(self.y_embedder(y + self.y_offset) + self.y_type)  # b Q d
         return torch.cat(tokens, dim=1) if tokens else None
 
 
@@ -180,7 +201,7 @@ class ChunkDiT(nn.Module):
 
     def forward(self, xt: torch.Tensor, t: torch.Tensor, y: torch.Tensor | None = None,
                 obs: torch.Tensor | None = None, obs_drop: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
-        """xt: b T d_a, t: b, y: b (long), obs: b d_o, obs_drop: b (bool) -> u: b T d_a"""
+        """xt: b T d_a, t: b, y: b (long) or b Q, obs: b d_o, obs_drop: b (bool) -> u: b T d_a"""
         cond = (y, obs, obs_drop)
         x = self.in_proj(xt)  # b T d
         x = self.dit(x, self.conditioner.vector(t, *cond), self.conditioner.tokens([t], *cond))

@@ -218,15 +218,26 @@ class ChunkTransform(nn.Module):
         return cls(**manifest)
 
 
+def _label(episode: dict) -> int | list[int]:
+    """The label of an episode: one number, or a list with one number for each attribute."""
+    label = np.asarray(episode.get("label", 0))
+    return int(label) if label.ndim == 0 else [int(k) for k in label]
+
+
 class ChunkDataset(DataSampler):
     """Action chunks with observation history, sampled from demonstration episodes.
 
     A sample starts at a random step t of an episode:
         "x1":  b T_chunk d_a   actions [a_t, ..., a_{t+T_chunk-1}], normalized
         "obs": b (n_obs_steps * d_o)   frames [o_{t-n+1}, ..., o_t], normalized
-        "y":   b               the episode label
+        "y":   b               the episode label (b Q if the label of an episode is a list of Q
+                               labels, one for each attribute: see `fm_policies.models`)
     Steps before the start repeat the first frame. Steps after the end repeat the last action, so
     the policy learns to hold the last command.
+
+    An episode can have "weight": a number, its relative probability in the sampling (default 1).
+    Use it for data that is not balanced, for example many episodes of one behavior and few of
+    another one.
 
     An episode can have "valid_until": (T,) integers. A chunk that starts at step t then counts
     in the loss only before step valid_until[t] (the batch gets a "mask"). Use it for an episode
@@ -263,8 +274,10 @@ class ChunkDataset(DataSampler):
         super().__init__()
         assert action_norm in ("std", "range", "capped")
         self.T_chunk, self.n_obs_steps, self.return_mask = T_chunk, n_obs_steps, return_mask
-        self.num_classes = max(int(ep.get("label", 0)) for ep in episodes) + 1
+        labels = np.array([_label(ep) for ep in episodes])  # N, or N Q for attributes
+        self.num_classes = int(labels.max()) + 1 if labels.ndim == 1 else tuple(int(k) + 1 for k in labels.max(0))
         self.has_limit = any(ep.get("valid_until") is not None for ep in episodes)
+        self.has_weights = any(ep.get("weight") is not None for ep in episodes)
 
         order = np.random.default_rng(seed).permutation(len(episodes))
         n_val = round(val_fraction * len(episodes))
@@ -294,7 +307,9 @@ class ChunkDataset(DataSampler):
             self._buffer(f"{split}_obs", obs)  # N T_pad d_o_raw
             self._buffer(f"{split}_actions", actions)  # N T_pad d_a_raw
             self._buffer(f"{split}_lengths", lengths)  # N
-            self._buffer(f"{split}_labels", torch.tensor([int(ep.get("label", 0)) for ep in eps]))  # N
+            self._buffer(f"{split}_labels", torch.tensor([_label(ep) for ep in eps]))  # N, or N Q
+            if self.has_weights:
+                self._buffer(f"{split}_weights", torch.tensor([float(ep.get("weight", 1.0)) for ep in eps]))  # N
             if self.has_limit:  # N T_pad: where a chunk from each step stops to count
                 limit = torch.full(actions.shape[:2], 2**30, dtype=torch.long)
                 for row, ep in enumerate(eps):
@@ -356,7 +371,12 @@ class ChunkDataset(DataSampler):
     def _indices(self, split: str, num_samples: int, generator: torch.Generator | None = None):
         """Random chunks: the episode (b,), the start step (b,) and the episode length (b,)."""
         lengths = getattr(self, f"{split}_lengths")
-        idx = torch.randint(0, len(lengths), (num_samples,), device=lengths.device, generator=generator)
+        if self.has_weights:  # an episode with a larger weight comes more often
+            idx = torch.multinomial(
+                getattr(self, f"{split}_weights"), num_samples, replacement=True, generator=generator
+            )
+        else:
+            idx = torch.randint(0, len(lengths), (num_samples,), device=lengths.device, generator=generator)
         start = torch.rand(num_samples, device=lengths.device, generator=generator) * lengths[idx]
         return idx, start.long(), lengths[idx]  # the start is in [0, length - 1]
 
@@ -406,7 +426,7 @@ def save_episodes(path: str, episodes: list[dict], meta: dict | None = None):
         f.attrs["meta"] = json.dumps(meta or {})
         for i, episode in enumerate(episodes):
             group = f.create_group(f"episode_{i:06d}")
-            group.attrs["label"] = int(episode.get("label", 0))
+            group.attrs["label"] = _label(episode)
             for kind in ("obs", "action"):
                 for name, values in episode[kind].items():
                     group.create_dataset(f"{kind}/{name}", data=np.asarray(values, dtype=np.float32))
@@ -418,7 +438,7 @@ def load_episodes(path: str) -> tuple[list[dict], dict]:
         episodes = [
             {"obs": {name: data[:] for name, data in f[key]["obs"].items()},
              "action": {name: data[:] for name, data in f[key]["action"].items()},
-             "label": int(f[key].attrs.get("label", 0))}
+             "label": _label({"label": f[key].attrs.get("label", 0)})}
             for key in sorted(f.keys())
         ]  # fmt: skip
         return episodes, json.loads(f.attrs.get("meta", "{}"))

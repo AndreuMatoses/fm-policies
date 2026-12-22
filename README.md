@@ -133,6 +133,13 @@ means the null label. If you also want guidance on the observation, build the mo
 `null_obs=True`: it then learns a "no observation" token, and the trainer and the samplers drop
 the observation together with the label.
 
+Attributes: a sample can have several labels, one for each attribute (a question with a fixed set
+of answers). Build the model with `num_classes=(K_1, ..., K_Q)` and give `y` with the shape b Q.
+Each attribute is one cross-attention token, and each one alone can be "not given" (its null label
+K_q). Train with `FlowTrainer(..., p_attr_drop=0.5)` to drop each attribute alone, so that the
+model can be asked for a part of the attributes. In `ChunkDataset` the label of an episode is then
+a list, and an episode can have a `weight` for data that is not balanced.
+
 How the conditioning enters a DiT (arguments of `Conditioner`, accepted by `ChunkDiT`,
 `DiscreteDiT` and `HybridDiT`):
 

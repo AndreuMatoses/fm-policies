@@ -388,18 +388,23 @@ class FlowTrainer(Trainer):
         - p_uncond: probability to replace the label by the null label. Necessary for
           classifier-free guidance at sampling time; 0 = off. The observation is not dropped,
           unless the model has `null_obs=True`.
+        - p_attr_drop: for a model with attributes (`y`: b Q): probability to replace the label
+          of each attribute alone by its null label. The model then learns each subset of the
+          attributes, so it can be asked for some of them only. `p_uncond` drops all of them.
         - t_sampling: "uniform", or "logit_normal" which puts more samples near t = 0.5
           (Esser et al. 2024, https://arxiv.org/abs/2403.03206).
         - ot_coupling: pair the noise and the data of each batch with `paths.ot_pair`.
     """
 
     def __init__(self, data, path: GaussianPath | None = None, p_uncond: float = 0.0,
-                 t_sampling: str = "uniform", ot_coupling: bool = False, use_autocast: bool = False):  # fmt: skip
+                 t_sampling: str = "uniform", ot_coupling: bool = False, use_autocast: bool = False,
+                 p_attr_drop: float = 0.0):  # fmt: skip
         super().__init__(use_autocast)
         assert t_sampling in ("uniform", "logit_normal")
         self.data = data
         self.path = path or GaussianPath()
         self.p_uncond = p_uncond
+        self.p_attr_drop = p_attr_drop
         self.t_sampling = t_sampling
         self.ot_coupling = ot_coupling
 
@@ -414,10 +419,16 @@ class FlowTrainer(Trainer):
         random part of the batch (CFG training). The observation stays. Only if the model has a
         "no observation" token, those samples also drop the observation (`obs_drop`)."""
         cond = {k: batch[k] for k in ("y", "obs") if k in batch}
+        null = self.model.null_label
+        has_y = "y" in cond and null is not None  # a model without labels ignores y
+        if has_y and cond["y"].dim() == 2 and getattr(self, "p_attr_drop", 0.0) > 0:  # each attribute alone
+            drop = torch.rand(cond["y"].shape, device=cond["y"].device) < self.p_attr_drop  # b Q
+            cond["y"] = torch.where(drop, torch.as_tensor(null, device=drop.device), cond["y"])
         if self.p_uncond > 0:
             drop = torch.rand(batch["x1"].shape[0], device=batch["x1"].device) < self.p_uncond  # b
-            if "y" in cond and self.model.null_label is not None:  # a model without labels ignores y
-                cond["y"] = torch.where(drop, self.model.null_label, cond["y"])
+            if has_y:  # with attributes (y: b Q) the sample drops all of them
+                rows = drop[:, None] if cond["y"].dim() == 2 else drop
+                cond["y"] = torch.where(rows, torch.as_tensor(null, device=drop.device), cond["y"])
             if "obs" in cond and drops_obs(self.model):
                 cond["obs_drop"] = drop
         return cond

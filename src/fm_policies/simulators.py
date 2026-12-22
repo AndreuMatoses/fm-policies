@@ -35,7 +35,7 @@ def _guided(net, guidance_scale: float, *inputs, y=None, obs=None):
     b = inputs[0].shape[0]
     cond = {k: torch.cat([v, v]) for k, v in cond.items()}
     if drop_y:
-        cond["y"][b:] = net.null_label
+        cond["y"][b:] = torch.as_tensor(net.null_label, device=y.device)  # a number, or one for each attribute
     if drop_obs:
         cond["obs_drop"] = torch.arange(2 * b, device=obs.device) >= b
     out = net(*(torch.cat([v, v]) for v in inputs), **cond)

@@ -238,3 +238,56 @@ def test_guidance_training_without_class_labels(tmp_path):
     data = ChunkDataset(point_robot_episodes([make_trajectories("sin", 4, 20)]), T_chunk=8)  # the batch has "y"
     net = ChunkDiT(**data.transform.model_kwargs(), dim=32, depth=1, heads=2)  # no `num_classes`
     FlowTrainer(data, p_uncond=0.5).train(net, num_steps=2, batch_size=8, output_dir=str(tmp_path))
+
+
+def test_attributes_several_labels_for_each_sample(tmp_path):
+    episodes = point_robot_episodes([make_trajectories("sin", 6, 20)])
+    for i, episode in enumerate(episodes):
+        episode["label"] = [i % 2, i % 3]  # two attributes, with 2 and 3 labels
+    save_episodes(str(tmp_path / "e.h5"), episodes)
+    assert load_episodes(str(tmp_path / "e.h5"))[0][3]["label"] == [1, 0]
+    data = ChunkDataset(episodes, T_chunk=8)
+    assert data.num_classes == (2, 3) and data.sample(5)["y"].shape == (5, 2)
+    net = ChunkDiT(**data.transform.model_kwargs(), dim=32, depth=1, heads=2, num_classes=data.num_classes)
+    assert net.null_label == (2, 3)
+    batch = data.sample(4)
+    xt, t = torch.randn_like(batch["x1"]), torch.rand(4)
+    null = torch.tensor([[2, 3]]).expand(4, -1)
+
+    def tokens(y):
+        return net.conditioner.tokens([t], y, batch["obs"])
+
+    with torch.no_grad():
+        net(xt, t, y=null, obs=batch["obs"])
+        # one token for each attribute, after the observation tokens
+        assert (
+            tokens(null).shape[1] == tokens(None).shape[1] == net.conditioner.obs_tokenizer(batch["obs"]).shape[1] + 2
+        )
+        # no label is the null label of each attribute; a given label changes its token only
+        assert torch.equal(tokens(None), tokens(null))
+        changed = (tokens(torch.tensor([[0, 3]] * 4)) != tokens(null)).any(-1)[0]
+        assert changed.tolist() == [False] * (len(changed) - 2) + [True, False]
+    # the training drops each attribute alone, and all of them
+    trainer = FlowTrainer(data, p_uncond=0.3, p_attr_drop=0.5)
+    trainer.model = net
+    torch.manual_seed(0)
+    y = trainer.drop_conditioning({**data.sample(400)})["y"]
+    given = y != torch.tensor([2, 3])
+    assert 0.25 < given.float().mean() < 0.45  # (1 - 0.3) * (1 - 0.5) = 0.35
+    assert (given[:, 0] != given[:, 1]).any()  # one attribute given, the other one not
+    trainer.train(net, num_steps=2, batch_size=8, output_dir=str(tmp_path))
+    # a policy gets the labels of all attributes, with guidance
+    policy = RecedingPolicy(net, data.transform, batch_size=3, n_action_exec=4, guidance_scale=2.0, y=[1, 3])
+    assert policy.y.shape == (3, 2)
+    obs = {name: torch.as_tensor(values[:1]).expand(3, -1) for name, values in episodes[0]["obs"].items()}
+    assert all(torch.isfinite(value).all() for value in policy.step(obs).values())
+
+
+def test_episode_weights_change_the_sampling():
+    episodes = point_robot_episodes([make_trajectories("sin", 4, 20)])
+    for i, episode in enumerate(episodes):
+        episode["label"], episode["weight"] = i, (9.0 if i == 2 else 1.0)
+    data = ChunkDataset(episodes, T_chunk=8)
+    torch.manual_seed(0)
+    share = (data.sample(3000)["y"] == 2).float().mean()
+    assert 0.7 < share < 0.8  # 9 of 12

@@ -73,9 +73,12 @@ class RecedingPolicy:
         return ode
 
     def set_y(self, y):
-        """Class label for the next chunks: an int for all environments, a (B,) tensor, or None."""
+        """Class label for the next chunks: an int for all environments, a (B,) tensor, or None.
+        For a model with attributes: (Q,) labels for all environments, or a (B, Q) tensor."""
         if y is not None:
-            y = torch.as_tensor(y, dtype=torch.long, device=self.device).expand(self.batch_size)
+            null = getattr(self.net, "null_label", None)
+            shape = (self.batch_size, len(null)) if isinstance(null, tuple) else (self.batch_size,)
+            y = torch.as_tensor(y, dtype=torch.long, device=self.device).expand(shape)
         self.y = y
         return self
 
