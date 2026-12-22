@@ -30,6 +30,9 @@ class RecedingPolicy:
         - guidance_scale: classifier-free guidance weight on the label (1 = no guidance, one
           network pass). It also acts on the observation if the model has `null_obs=True`.
         - y: class label for all environments, or a (B,) tensor. None = no label.
+        - compose: for a model with attributes, the guidance has one term for each given attribute
+          (`simulators._composed`), not one term for all of them together. With `guidance_scale`
+          1 and one given attribute it is equal to no guidance.
         - simulator: "ode" (Euler) or "sde" (Euler-Maruyama on `LangevinFlowSDE` with `sigma`).
         - path: the path of the training, `LinearPath()` by default.
         - profile: record the wall time of each replan in `replan_times` (synchronizes CUDA).
@@ -46,7 +49,7 @@ class RecedingPolicy:
     def __init__(self, net, transform, *, batch_size: int = 1, n_action_exec: int | None = None,
                  num_steps: int = 10, guidance_scale: float = 1.0, y=None, simulator: str = "ode",
                  sigma: float = 1.0, path: GaussianPath | None = None, profile: bool = False,
-                 noise_scale: float = 1.0):  # fmt: skip
+                 noise_scale: float = 1.0, compose: bool = False):  # fmt: skip
         assert simulator in ("ode", "sde")
         self.net = net
         self.noise_scale = noise_scale
@@ -59,7 +62,7 @@ class RecedingPolicy:
         self.profile = profile
         self.replan_times = []  # seconds
 
-        self.ode = self._make_ode(VectorFieldODE(net, guidance_scale))
+        self.ode = self._make_ode(VectorFieldODE(net, guidance_scale, compose))
         if simulator == "ode":
             self.simulator = EulerSimulator(self.ode)
         else:

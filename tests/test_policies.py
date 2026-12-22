@@ -281,6 +281,18 @@ def test_attributes_several_labels_for_each_sample(tmp_path):
     assert policy.y.shape == (3, 2)
     obs = {name: torch.as_tensor(values[:1]).expand(3, -1) for name, values in episodes[0]["obs"].items()}
     assert all(torch.isfinite(value).all() for value in policy.step(obs).values())
+    # composed guidance: with one given attribute and scale 1 it is the conditional field
+    from fm_policies.simulators import VectorFieldODE
+
+    one = torch.tensor([[1, 3]] * 4)
+    plain, composed = VectorFieldODE(net), VectorFieldODE(net, compose=True)
+    with torch.no_grad():
+        assert torch.allclose(plain.drift_coefficient(xt, t, y=one, obs=batch["obs"]),
+                              composed.drift_coefficient(xt, t, y=one, obs=batch["obs"]), atol=1e-5)  # fmt: skip
+        both = composed.drift_coefficient(xt, t, y=torch.tensor([[1, 0]] * 4), obs=batch["obs"])
+    assert both.shape == xt.shape and torch.isfinite(both).all()
+    composed_policy = RecedingPolicy(net, data.transform, batch_size=3, n_action_exec=4, y=[1, 0], compose=True)
+    assert all(torch.isfinite(value).all() for value in composed_policy.step(obs).values())
 
 
 def test_episode_weights_change_the_sampling():

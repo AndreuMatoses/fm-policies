@@ -17,6 +17,30 @@ from fm_policies.models import drops_obs
 from fm_policies.paths import GaussianPath, MaskedDiscretePath, expand_t
 
 
+def _composed(net, guidance_scale: float, *inputs, y, obs=None):
+    """Guidance for a model with attributes (`y`: b Q), one term for each attribute that is given:
+    out_null + w * sum_q (out_q - out_null), where pass q has only attribute q (Liu et al. 2022,
+    https://arxiv.org/abs/2206.01714). It treats the attributes as independent given the sample,
+    so it can ask for a combination of labels that the training data does not have. The usual
+    guidance (`_guided`) has one pass with all given attributes together. The observation stays.
+    """
+    null = torch.as_tensor(net.null_label, device=y.device)  # Q
+    given = [q for q in range(y.shape[1]) if (y[:, q] != null[q]).any()]
+    alone = [null.expand_as(y)]  # the null pass, then one pass for each attribute alone
+    for q in given:
+        only = null.expand_as(y).clone()
+        only[:, q] = y[:, q]
+        alone.append(only)
+    n = len(alone)
+    cond = {"y": torch.cat(alone)}
+    if obs is not None:
+        cond["obs"] = torch.cat([obs] * n)
+    out = net(*(torch.cat([v] * n) for v in inputs), **cond)
+    assert not isinstance(out, tuple), "composed guidance: only for a model with one output"
+    out_null, *parts = out.chunk(n)
+    return out_null + guidance_scale * sum(part - out_null for part in parts)
+
+
 def _guided(net, guidance_scale: float, *inputs, y=None, obs=None):
     """Network output with classifier-free guidance: (1 - w) out_null + w out_cond.
 
@@ -74,11 +98,14 @@ class VectorFieldODE(ODE):
     At w = 1, and for a model with nothing to drop, there is only one pass.
     """
 
-    def __init__(self, net, guidance_scale: float = 1.0):
+    def __init__(self, net, guidance_scale: float = 1.0, compose: bool = False):
         self.net = net
         self.guidance_scale = guidance_scale
+        self.compose = compose  # for a model with attributes: one guidance term for each (`_composed`)
 
     def drift_coefficient(self, xt, t, y=None, obs=None):
+        if self.compose and y is not None and y.dim() == 2:
+            return _composed(self.net, self.guidance_scale, xt, t, y=y, obs=obs)
         return _guided(self.net, self.guidance_scale, xt, t, y=y, obs=obs)
 
 
